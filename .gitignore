@@ -1,0 +1,27 @@
+# Build outputs
+plugin/target/
+dist/
+
+# Python virtualenvs & caches
+worker/.venv/
+**/__pycache__/
+.pytest_cache/
+*.pyc
+
+# Model weights & partial downloads (never commit weights)
+*.pt
+*.pth
+*.safetensors
+*.onnx
+*.engine
+*.part
+
+# Runtime state & logs
+*.log
+daemon.json
+config.json
+
+# Temp / OS clutter
+.tmp/
+.DS_Store
+Thumbs.db

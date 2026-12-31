@@ -1,0 +1,98 @@
+"""Configuration constants, paths, and model tier registry."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+PROTOCOL_VERSION = 1
+MAX_MESSAGE_BYTES = 16 * 1024 * 1024  # 16 MiB
+DEFAULT_IDLE_TIMEOUT_S = 1800  # 30 minutes
+MAX_CAUSAL_SESSIONS = 4
+MIN_CACHE_SIZE = 2
+MAX_CACHE_SIZE = 16
+MAX_IMAGE_DIM = 8192
+
+MUTEX_NAME = r"Local\BAE_DepthPro2_Daemon_v1"
+CHECKPOINT_ROOT = "https://ml-site.cdn-apple.com/models/depth-pro-2"
+
+WORKER_DIR = Path(__file__).resolve().parent.parent
+THIRD_PARTY_SRC = WORKER_DIR / "third_party" / "ml-depth-pro-2" / "src"
+
+
+@dataclass(frozen=True)
+class TierSpec:
+    tier: str
+    preset: str
+    filename: str
+    url: str
+    approx_bytes: int
+
+
+TIER_SPECS: dict[str, TierSpec] = {
+    "S": TierSpec(
+        tier="S",
+        preset="depthpro2-s",
+        filename="depthpro2-s-bgcc6f8bg3.pt",
+        url=f"{CHECKPOINT_ROOT}/depthpro2-s-bgcc6f8bg3.pt",
+        approx_bytes=97_000_000,
+    ),
+    "B": TierSpec(
+        tier="B",
+        preset="depthpro2-b",
+        filename="depthpro2-b-xb7m9egktw.pt",
+        url=f"{CHECKPOINT_ROOT}/depthpro2-b-xb7m9egktw.pt",
+        approx_bytes=386_000_000,
+    ),
+    "L": TierSpec(
+        tier="L",
+        preset="depthpro2-l",
+        filename="depthpro2-l-tegstu7fim.pt",
+        url=f"{CHECKPOINT_ROOT}/depthpro2-l-tegstu7fim.pt",
+        approx_bytes=1_330_000_000,
+    ),
+    "H+": TierSpec(
+        tier="H+",
+        preset="depthpro2-h",
+        filename="depthpro2-h-eivtm5w7m5.pt",
+        url=f"{CHECKPOINT_ROOT}/depthpro2-h-eivtm5w7m5.pt",
+        approx_bytes=3_490_000_000,
+    ),
+}
+
+AVAILABLE_TIERS: tuple[str, ...] = ("S", "B", "L", "H+")
+
+FOV_FILENAME = "depthpro2-fov-ew55zg4kq7.pt"
+FOV_URL = f"{CHECKPOINT_ROOT}/{FOV_FILENAME}"
+FOV_APPROX_BYTES = 94_000_000
+
+
+def default_base_dir() -> Path:
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        return Path(local_app_data) / "BAE" / "DepthPro2"
+    return Path.home() / "AppData" / "Local" / "BAE" / "DepthPro2"
+
+
+def default_state_file() -> Path:
+    return default_base_dir() / "daemon.json"
+
+
+def default_log_file() -> Path:
+    return default_base_dir() / "worker.log"
+
+
+def default_models_dir() -> Path:
+    override = os.environ.get("DEPTHPRO2_MODEL_DIR")
+    if override:
+        return Path(override)
+    return default_base_dir() / "models"
+
+
+def downloaded_tiers(models_dir: Path) -> list[str]:
+    return [t for t in AVAILABLE_TIERS if (models_dir / TIER_SPECS[t].filename).is_file()]
+
+
+def is_fov_downloaded(models_dir: Path) -> bool:
+    return (models_dir / FOV_FILENAME).is_file()
