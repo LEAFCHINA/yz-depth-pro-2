@@ -13,11 +13,14 @@ RUSTUP_HOME_EFF="${RUSTUP_HOME:-$HOME/.rustup}"
 
 # Put $HOME first so more specific prefixes ($CARGO_HOME, $RUSTUP_HOME, $REPO_ROOT) win.
 # Use 0x1f separator in CARGO_ENCODED_RUSTFLAGS so paths containing spaces remap cleanly.
+# Set Mach-O LC_ID_DYLIB via -install_name so the build-dir absolute path is never embedded.
 REMAP_FLAGS=(
     "--remap-path-prefix=$HOME=/user"
     "--remap-path-prefix=$CARGO_HOME_EFF=/cargo"
     "--remap-path-prefix=$RUSTUP_HOME_EFF=/rustup"
     "--remap-path-prefix=$REPO_ROOT=/src"
+    "-C"
+    "link-arg=-Wl,-install_name,@rpath/YZDepthPro2"
 )
 IFS=$'\x1f'
 ENCODED_FLAGS="${REMAP_FLAGS[*]}"
