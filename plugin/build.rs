@@ -14,9 +14,9 @@ mod win_pipl {
         (major << 19) | (minor << 15) | (bug << 11) | (stage << 9) | build
     }
 
-    // Version 0.1.1 Release build 1 packed as:
+    // Version 0.1.2 Release build 1 packed as:
     // major (7b) << 19 | minor (4b) << 15 | bug (4b) << 11 | stage (2b, 3=Release) << 9 | build (9b)
-    const EFFECT_VERSION: u32 = pack_ae_version(0, 1, 1, 3, 1);
+    const EFFECT_VERSION: u32 = pack_ae_version(0, 1, 2, 3, 1);
     const SPEC_MAJOR: u16 = 13;
     const SPEC_MINOR: u16 = 29;
 
@@ -102,8 +102,8 @@ mod win_pipl {
             r#"16000 PiPL "{pipl_rc}"
 
 1 VERSIONINFO
-FILEVERSION 0,1,1,1
-PRODUCTVERSION 0,1,1,1
+FILEVERSION 0,1,2,1
+PRODUCTVERSION 0,1,2,1
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -116,12 +116,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "YZ Tools"
             VALUE "FileDescription", "YZ Depth pro2 effect plug-in for BAE and compatible hosts"
-            VALUE "FileVersion", "0.1.1.1"
+            VALUE "FileVersion", "0.1.2.1"
             VALUE "InternalName", "YZ_DepthPro2"
             VALUE "LegalCopyright", "MIT License (plug-in code); Apple Research Model License (BYO weights)"
             VALUE "OriginalFilename", "DepthPro2.aex"
             VALUE "ProductName", "YZ Depth pro2"
-            VALUE "ProductVersion", "0.1.1.1"
+            VALUE "ProductVersion", "0.1.2.1"
         END
     END
     BLOCK "VarFileInfo"

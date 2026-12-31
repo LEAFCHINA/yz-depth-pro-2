@@ -50,21 +50,21 @@ jobs:
           chmod +x scripts/package_macos.sh scripts/install.sh
           bash scripts/package_macos.sh "$VERSION"
 
-      - name: Download & test with BAE 0.2.13 macOS bae-aex-runner
+      - name: Download & test with BAE 0.2.15 macOS bae-aex-runner
         env:
           VERSION: ${{ steps.pkg.outputs.version }}
         run: |
           set -euo pipefail
-          DMG="$RUNNER_TEMP/BAE-0.2.13-aarch64-macos.dmg"
+          DMG="$RUNNER_TEMP/BAE-0.2.15-aarch64-macos.dmg"
           MOUNT="$RUNNER_TEMP/bae-dmg"
           mkdir -p "$MOUNT"
           curl -fSL \
-            "https://github.com/FELIXDAD/BetterEffects/releases/download/v0.2.13/BAE-0.2.13-aarch64-macos.dmg" \
+            "https://github.com/FELIXDAD/BetterEffects/releases/download/v0.2.15/BAE-0.2.15-aarch64-macos.dmg" \
             -o "$DMG"
           hdiutil attach -nobrowse -readonly -mountpoint "$MOUNT" "$DMG"
           RUNNER="$(find "$MOUNT" -maxdepth 4 -name "bae-aex-runner" -type f | head -n 1)"
           if [[ -z "$RUNNER" ]]; then
-            echo "ERROR: bae-aex-runner not found inside BAE-0.2.13-aarch64-macos.dmg" >&2
+            echo "ERROR: bae-aex-runner not found inside BAE-0.2.15-aarch64-macos.dmg" >&2
             find "$MOUNT" -maxdepth 4 >&2
             exit 1
           fi

@@ -30,7 +30,7 @@ from .config import (
     downloaded_tiers,
     is_fov_downloaded,
 )
-from .downloads import DownloadCancelledError
+from .downloads import DownloadCancelledError, DownloadRequiredError
 from .protocol import ProtocolError, recv_message, send_message
 from .shm import open_shared_memory, read_rgb_f32, validate_shm_layout, write_inv_depth_f32
 
@@ -319,6 +319,10 @@ class DepthPro2Daemon:
             cache_size = int(req.get("cache_size", 8))
             fov_mode = str(req.get("fov_mode", "auto"))
             manual_focal_px = float(req.get("manual_focal_px", 0.0))
+            raw_allow = req.get("allow_download", False)
+            if not isinstance(raw_allow, bool):
+                raise ValueError("allow_download must be a boolean.")
+            allow_download = raw_allow
             validate_shm_layout(shm_name, shm_size, width, height, in_offset, out_offset)
         except (KeyError, TypeError, ValueError) as exc:
             safe_send({"ok": False, "status": "error", "error": f"invalid infer request: {exc}"})
@@ -360,6 +364,7 @@ class DepthPro2Daemon:
                             cache_size=cache_size,
                             fov_mode=fov_mode,
                             manual_focal_px=manual_focal_px,
+                            allow_download=allow_download,
                             on_progress=hb.direct_emit,
                         )
                     write_inv_depth_f32(mm, res.inv_depth, out_offset)
@@ -379,6 +384,23 @@ class DepthPro2Daemon:
                     "infer_height": res.infer_height,
                 }
             )
+        except DownloadRequiredError as exc:
+            LOGGER.info(
+                "Download confirmation required for missing checkpoints: %s",
+                [m["filename"] for m in exc.missing],
+            )
+            try:
+                safe_send(
+                    {
+                        "ok": False,
+                        "status": "download_required",
+                        "missing": exc.missing,
+                        "models_dir": exc.models_dir,
+                        "error": str(exc),
+                    }
+                )
+            except OSError:
+                LOGGER.debug("Client socket closed before download_required could be sent.")
         except DownloadCancelledError as exc:
             LOGGER.info("Download cancelled cleanly: %s", exc)
             return

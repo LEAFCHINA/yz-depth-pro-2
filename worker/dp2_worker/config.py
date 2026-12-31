@@ -37,28 +37,28 @@ TIER_SPECS: dict[str, TierSpec] = {
         preset="depthpro2-s",
         filename="depthpro2-s-bgcc6f8bg3.pt",
         url=f"{CHECKPOINT_ROOT}/depthpro2-s-bgcc6f8bg3.pt",
-        approx_bytes=97_000_000,
+        approx_bytes=97_312_859,
     ),
     "B": TierSpec(
         tier="B",
         preset="depthpro2-b",
         filename="depthpro2-b-xb7m9egktw.pt",
         url=f"{CHECKPOINT_ROOT}/depthpro2-b-xb7m9egktw.pt",
-        approx_bytes=386_000_000,
+        approx_bytes=386_124_571,
     ),
     "L": TierSpec(
         tier="L",
         preset="depthpro2-l",
         filename="depthpro2-l-tegstu7fim.pt",
         url=f"{CHECKPOINT_ROOT}/depthpro2-l-tegstu7fim.pt",
-        approx_bytes=1_330_000_000,
+        approx_bytes=1_335_953_363,
     ),
     "H+": TierSpec(
         tier="H+",
         preset="depthpro2-h",
         filename="depthpro2-h-eivtm5w7m5.pt",
         url=f"{CHECKPOINT_ROOT}/depthpro2-h-eivtm5w7m5.pt",
-        approx_bytes=3_490_000_000,
+        approx_bytes=3_488_607_459,
     ),
 }
 
@@ -66,7 +66,7 @@ AVAILABLE_TIERS: tuple[str, ...] = ("S", "B", "L", "H+")
 
 FOV_FILENAME = "depthpro2-fov-ew55zg4kq7.pt"
 FOV_URL = f"{CHECKPOINT_ROOT}/{FOV_FILENAME}"
-FOV_APPROX_BYTES = 94_000_000
+FOV_APPROX_BYTES = 93_884_773
 
 
 def default_base_dir() -> Path:

@@ -567,9 +567,12 @@ def throttled_http_server(total_bytes: int, chunk_bytes: int = 32 * 1024, delay_
 
 
 def test_download_progress_fields_and_cancel(tmp_path: Path) -> None:
+    import hashlib
+
     from dp2_worker.downloads import DownloadCancelledError, ensure_checkpoint
 
     total = 2 * 1024 * 1024  # 2 MiB; at 64 KiB / 0.05 s ~= 1.6s download -> multiple ~0.25s frames
+    stub_sha = hashlib.sha256(b"Z" * total).hexdigest()
     with throttled_http_server(total, chunk_bytes=64 * 1024, delay_s=0.05) as (url, _stats):
         models_dir = tmp_path / "models_unit"
         events: list[tuple[float, str, int, str, dict[str, Any]]] = []
@@ -584,6 +587,7 @@ def test_download_progress_fields_and_cancel(tmp_path: Path) -> None:
             "depthpro2-l",
             total,
             tier="L",
+            expected_sha256=stub_sha,
             on_progress=record,
         )
         assert path.is_file() and path.stat().st_size == total
@@ -628,13 +632,16 @@ def test_download_progress_fields_and_cancel(tmp_path: Path) -> None:
                 "depthpro2-l",
                 total,
                 tier="L",
+                expected_sha256=stub_sha,
                 on_progress=abort_after_two,
             )
         assert not (cancel_dir / "depthpro2-l-stub.pt").exists()
         assert not list(cancel_dir.glob("*.part")), "Leftover .part file after cancel."
 
-    # Real daemon TCP disconnect test: patch TIER_SPECS['L'] in-memory inside the test daemon process.
-    with throttled_http_server(4 * 1024 * 1024, chunk_bytes=64 * 1024, delay_s=0.05) as (url, _stats):
+    # Real daemon TCP disconnect test: patch CHECKPOINT_SPECS['L'] in-memory inside the test daemon process.
+    cancel_total = 4 * 1024 * 1024
+    cancel_sha = hashlib.sha256(b"Z" * cancel_total).hexdigest()
+    with throttled_http_server(cancel_total, chunk_bytes=64 * 1024, delay_s=0.05) as (url, _stats):
         daemon_models = tmp_path / "models_daemon"
         daemon_models.mkdir(parents=True, exist_ok=True)
         # Reuse already-downloaded S & FoV checkpoints via hardlink/symlink? Keep simple: pass CPU-free
@@ -645,9 +652,10 @@ def test_download_progress_fields_and_cancel(tmp_path: Path) -> None:
         harness = (
             "import sys; "
             f"sys.path.insert(0, {str(WORKER_DIR)!r}); "
-            "from dp2_worker import config, daemon; "
-            f"config.TIER_SPECS['L'] = config.TierSpec(tier='L', preset='depthpro2-l', "
-            f"filename='depthpro2-l-stub.pt', url={url!r}, approx_bytes=4194304); "
+            "from dp2_worker import daemon, downloads; "
+            f"downloads.CHECKPOINT_SPECS['L'] = downloads.CheckpointSpec(tier='L', "
+            f"filename='depthpro2-l-stub.pt', url={url!r}, expected_bytes={cancel_total}, "
+            f"sha256={cancel_sha!r}); "
             f"raise SystemExit(daemon.main(['--state-file', {str(state_file)!r}, "
             f"'--models-dir', {str(daemon_models)!r}, '--log-file', {str(log_file)!r}, "
             f"'--mutex-name', {mutex_name!r}, '--device', 'cpu', '--idle-timeout', '60']))"
@@ -677,6 +685,7 @@ def test_download_progress_fields_and_cancel(tmp_path: Path) -> None:
                     "temporal_mode": "single",
                     "fov_mode": "manual",
                     "manual_focal_px": 500.0,
+                    "allow_download": True,
                 }
                 got: list[dict[str, Any]] = []
                 with socket.create_connection((state["host"], int(state["port"])), timeout=15.0) as sock:
@@ -832,3 +841,163 @@ def test_shm_and_single_instance_lock_protocol(tmp_path: Path) -> None:
         if proc.poll() is None:
             proc.terminate()
             proc.wait(timeout=10)
+
+
+def test_download_gate_and_sha256_verification(tmp_path: Path) -> None:
+    """Verify allow_download gate (0 HTTP hits), matching SHA-256, tampered download, and corrupt local file."""
+    import hashlib
+
+    from dp2_worker.downloads import (
+        ChecksumMismatchError,
+        clear_verified_cache,
+        ensure_checkpoint,
+        verify_file_sha256,
+    )
+
+    payload_size = 128 * 1024
+    good_sha = hashlib.sha256(b"Z" * payload_size).hexdigest()
+    bad_sha = "0" * 64
+    clear_verified_cache()
+
+    # Unit checks: matching download, tampered download deletes .part, corrupt local file preserved.
+    with throttled_http_server(payload_size, chunk_bytes=32 * 1024, delay_s=0.0) as (url, stats):
+        good_dir = tmp_path / "sha_good"
+        dest = ensure_checkpoint(
+            good_dir,
+            "depthpro2-l-stub.pt",
+            url,
+            "depthpro2-l",
+            payload_size,
+            tier="L",
+            expected_sha256=good_sha,
+        )
+        assert dest.is_file() and dest.stat().st_size == payload_size
+        assert not list(good_dir.glob("*.part"))
+        assert stats["requests"] == 1
+        # Cached verification succeeds without failing.
+        assert verify_file_sha256(dest, good_sha, payload_size) == good_sha
+
+        tampered_dir = tmp_path / "sha_tampered"
+        with pytest.raises(ChecksumMismatchError, match="SHA-256"):
+            ensure_checkpoint(
+                tampered_dir,
+                "depthpro2-l-stub.pt",
+                url,
+                "depthpro2-l",
+                payload_size,
+                tier="L",
+                expected_sha256=bad_sha,
+            )
+        assert not (tampered_dir / "depthpro2-l-stub.pt").exists()
+        assert not list(tampered_dir.glob("*.part")), "Tampered download must delete .part."
+
+        # Pre-existing corrupted local file must fail SHA-256 and NOT be deleted.
+        corrupt_dir = tmp_path / "sha_corrupt"
+        corrupt_dir.mkdir(parents=True, exist_ok=True)
+        corrupt_file = corrupt_dir / "depthpro2-l-stub.pt"
+        corrupt_bytes = b"X" * payload_size
+        corrupt_file.write_bytes(corrupt_bytes)
+        with pytest.raises(ChecksumMismatchError, match="SHA-256"):
+            ensure_checkpoint(
+                corrupt_dir,
+                "depthpro2-l-stub.pt",
+                url,
+                "depthpro2-l",
+                payload_size,
+                tier="L",
+                expected_sha256=good_sha,
+            )
+        assert corrupt_file.is_file() and corrupt_file.read_bytes() == corrupt_bytes
+
+    # Live daemon checks: allow_download omitted/false -> download_required with 0 HTTP hits;
+    # tampered payload with allow_download=true -> status:error + .part deleted;
+    # corrupt local file -> status:error + user file kept.
+    with throttled_http_server(payload_size, chunk_bytes=32 * 1024, delay_s=0.0) as (url, stats):
+        models_dir = tmp_path / "daemon_sha_models"
+        models_dir.mkdir(parents=True, exist_ok=True)
+        state_file = tmp_path / "sha_daemon.json"
+        lock_file = tmp_path / "sha_daemon.lock"
+        log_file = tmp_path / "sha_worker.log"
+        mutex_name = f"Local\\BAE_DepthPro2_ShaTest_{uuid.uuid4().hex[:12]}"
+        harness = (
+            "import sys; "
+            f"sys.path.insert(0, {str(WORKER_DIR)!r}); "
+            "from dp2_worker import daemon, downloads; "
+            f"downloads.CHECKPOINT_SPECS['L'] = downloads.CheckpointSpec(tier='L', "
+            f"filename='depthpro2-l-stub.pt', url={url!r}, expected_bytes={payload_size}, "
+            f"sha256={bad_sha!r}); "
+            f"raise SystemExit(daemon.main(['--state-file', {str(state_file)!r}, "
+            f"'--models-dir', {str(models_dir)!r}, '--log-file', {str(log_file)!r}, "
+            f"'--mutex-name', {mutex_name!r}, '--lock-file', {str(lock_file)!r}, "
+            "'--device', 'cpu', '--idle-timeout', '60']))"
+        )
+        proc = subprocess.Popen([sys.executable, "-c", harness], cwd=str(WORKER_DIR))
+        try:
+            state = wait_for_state(state_file, timeout_s=20.0)
+            h, w = 64, 64
+            in_bytes = h * w * 3 * 4
+            out_offset = align64(in_bytes)
+            shm_size = out_offset + h * w * 4
+            with client_shm(tmp_path, "sha", shm_size) as shm:
+                shm.write(0, np.zeros((h, w, 3), dtype="<f4").tobytes())
+                base_req = {
+                    "cmd": "infer",
+                    "token": state["token"],
+                    "shm_name": shm.name,
+                    "shm_size": shm_size,
+                    "width": w,
+                    "height": h,
+                    "in_offset": 0,
+                    "out_offset": out_offset,
+                    "tier": "L",
+                    "max_long_side": 64,
+                    "temporal_mode": "single",
+                    "fov_mode": "manual",
+                    "manual_focal_px": 500.0,
+                }
+                # 1) allow_download omitted -> download_required, 0 HTTP requests.
+                _, resp_omit = rpc(state, base_req)
+                assert resp_omit["ok"] is False and resp_omit["status"] == "download_required"
+                assert resp_omit["models_dir"] == str(models_dir)
+                assert len(resp_omit["missing"]) == 1
+                m = resp_omit["missing"][0]
+                assert m == {
+                    "tier": "L",
+                    "filename": "depthpro2-l-stub.pt",
+                    "expected_bytes": payload_size,
+                    "url": url,
+                    "sha256": bad_sha,
+                }
+                assert stats["requests"] == 0
+
+                # 2) allow_download explicitly false -> still 0 HTTP requests.
+                _, resp_false = rpc(state, {**base_req, "allow_download": False})
+                assert resp_false["ok"] is False and resp_false["status"] == "download_required"
+                assert stats["requests"] == 0
+
+                # 3) allow_download true with tampered hash -> error mentioning SHA-256, no .part left.
+                _, resp_bad = rpc(state, {**base_req, "allow_download": True})
+                assert resp_bad["ok"] is False and resp_bad["status"] == "error"
+                assert "SHA-256" in resp_bad["error"]
+                assert stats["requests"] == 1
+                assert not (models_dir / "depthpro2-l-stub.pt").exists()
+                assert not list(models_dir.glob("*.part"))
+
+                # 4) Corrupted existing file -> error mentioning SHA-256, file preserved untouched.
+                corrupt_path = models_dir / "depthpro2-l-stub.pt"
+                corrupt_bytes = b"C" * payload_size
+                corrupt_path.write_bytes(corrupt_bytes)
+                _, resp_corrupt = rpc(state, {**base_req, "allow_download": False})
+                assert resp_corrupt["ok"] is False and resp_corrupt["status"] == "error"
+                assert "SHA-256" in resp_corrupt["error"]
+                assert corrupt_path.is_file() and corrupt_path.read_bytes() == corrupt_bytes
+                assert stats["requests"] == 1
+
+            _, sd = rpc(state, {"cmd": "shutdown", "token": state["token"]})
+            assert sd["ok"] is True
+            assert proc.wait(timeout=15) == 0
+            assert not state_file.exists()
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=10)

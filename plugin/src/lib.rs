@@ -4,7 +4,7 @@
 #![allow(clippy::unnecessary_cast)]
 
 pub mod i18n;
-mod ipc;
+pub mod ipc;
 mod log;
 pub mod macos_pipl;
 mod params;
@@ -27,7 +27,7 @@ const fn pack_ae_version(major: u32, minor: u32, bug: u32, stage: u32, build: u3
 }
 
 // Must match plugin/build.rs and plugin/src/macos_pipl.rs identically!
-pub(crate) const EFFECT_VERSION: u32 = pack_ae_version(0, 1, 1, 3, 1);
+pub(crate) const EFFECT_VERSION: u32 = pack_ae_version(0, 1, 2, 3, 1);
 // PF_OutFlag_I_DO_DIALOG enables Header "Options..." / "选项..." button.
 // PF_OutFlag_SEND_DO_DIALOG is intentionally OMITTED so it never auto-opens on apply.
 pub(crate) const OUT_FLAGS: ae::PF_OutFlags = (ae::PF_OutFlag_I_DO_DIALOG
@@ -92,7 +92,7 @@ fn infer_or_cached(
     input: &ae::PF_EffectWorld,
     depth: BitDepth,
     params: &Params,
-) -> Result<CachedDepth, String> {
+) -> Result<Option<CachedDepth>, String> {
     let width = input.width.max(0) as u32;
     let height = input.height.max(0) as u32;
     if width == 0 || height == 0 || input.data.is_null() {
@@ -114,7 +114,7 @@ fn infer_or_cached(
     let key = CacheKey::build(&rgb, width, height, params, &session, frame_idx);
 
     if let Some(hit) = cache().lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return Ok(hit);
+        return Ok(Some(hit));
     }
 
     let lang = i18n::detect_language(in_data.pica_basicP);
@@ -136,7 +136,10 @@ fn infer_or_cached(
         log::log_line(&format!("progress {cur}/{total}: {msg}"));
         unsafe { report_progress(in_data, cur, total) };
     };
-    let res = ipc::infer(&spec, &rgb, &mut abort_cb, &mut progress_cb)?;
+    let res = match ipc::infer(&spec, &rgb, &mut abort_cb, &mut progress_cb)? {
+        ipc::InferOutcome::Ready(r) => r,
+        ipc::InferOutcome::Declined => return Ok(None),
+    };
     log::log_line(&format!(
         "inferred {}x{} tier={} mode={} f={:.1}px ms={:.1} reset={}",
         width,
@@ -157,7 +160,7 @@ fn infer_or_cached(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(key, entry.clone());
-    Ok(entry)
+    Ok(Some(entry))
 }
 
 unsafe fn render_into(
@@ -186,7 +189,7 @@ unsafe fn render_into(
         return ae::PF_Err_NONE as ae::PF_Err;
     };
     match infer_or_cached(in_data, in_w, depth, params) {
-        Ok(cached) => {
+        Ok(Some(cached)) => {
             // SAFETY: Input and output worlds are valid for the duration of render.
             unsafe {
                 postprocess::write_depth_output(
@@ -201,6 +204,25 @@ unsafe fn render_into(
                     [out_w.origin_x, out_w.origin_y],
                     out_w.width as u32,
                     out_w.height as u32,
+                );
+            }
+            ae::PF_Err_NONE as ae::PF_Err
+        }
+        Ok(None) => {
+            // User declined or cancelled model download; pass through source silently.
+            unsafe {
+                postprocess::copy_passthrough(
+                    in_w.data.cast::<u8>(),
+                    in_w.rowbytes as isize,
+                    in_w.width.max(0) as u32,
+                    in_w.height.max(0) as u32,
+                    [in_w.origin_x, in_w.origin_y],
+                    out_w.data.cast::<u8>(),
+                    out_w.rowbytes as isize,
+                    out_w.width.max(0) as u32,
+                    out_w.height.max(0) as u32,
+                    [out_w.origin_x, out_w.origin_y],
+                    depth,
                 );
             }
             ae::PF_Err_NONE as ae::PF_Err
@@ -386,7 +408,7 @@ unsafe fn dispatch(
         c if c == ae::PF_Cmd_ABOUT as u32 => {
             write_return_msg(
                 out_data,
-                "YZ Depth pro2 v0.1.1 (YZ Tools)\rMonocular & causal video depth plug-in.\rPlug-in code: MIT. BYO Weights: Apple Research Model License (non-commercial).",
+                "YZ Depth pro2 v0.1.2 (YZ Tools)\rMonocular & causal video depth plug-in.\rPlug-in code: MIT. BYO Weights: Apple Research Model License (non-commercial).",
             );
             ae::PF_Err_NONE as ae::PF_Err
         }
@@ -414,8 +436,11 @@ unsafe fn dispatch(
                 if u.param_index == PARAM_CLEAR_CACHE {
                     cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
                     ipc::clear_cache(None);
+                    let reenabled = ipc::clear_declined_downloads();
                     out_data.out_flags |= ae::PF_OutFlag_FORCE_RERENDER as ae::PF_OutFlags;
-                    log::log_line("cache cleared by user button");
+                    log::log_line(&format!(
+                        "cache cleared by user button (re-enabled {reenabled} declined download tier(s))"
+                    ));
                 } else if u.param_index == PARAM_HELP_MODELS {
                     let lang = i18n::detect_language(in_data.pica_basicP);
                     ui::show_help_dialog(lang);

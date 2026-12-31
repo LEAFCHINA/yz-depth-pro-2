@@ -7,7 +7,7 @@
 
 ![YZ Depth pro2 Preview](docs/images/depth_pro_2_preview.png)
 
-支持 **BAE 0.2.12**、**BAE 0.2.13** 及兼容 `.aex` / `.plugin` 的宿主程序。采用 **Rust 原生插件外壳 + 独立本机推理守护进程（TCP + 共享内存零拷贝）** 架构（Windows 使用 CUDA + 命名共享内存，macOS Apple Silicon 使用 MPS/CPU + `0o600` 文件映射 `mmap`），自动跟随 BAE 界面中英文语言，切换后期参数时直接命中内存缓存（`< 2 ms`），无需重跑神经网络。
+支持 **BAE 0.2.12**、**BAE 0.2.13**、**BAE 0.2.15** 及兼容 `.aex` / `.plugin` 的宿主程序。采用 **Rust 原生插件外壳 + 独立本机推理守护进程（TCP + 共享内存零拷贝）** 架构（Windows 使用 CUDA + 命名共享内存，macOS Apple Silicon 使用 MPS/CPU + `0o600` 文件映射 `mmap`），自动跟随 BAE 界面中英文语言，切换后期参数时直接命中内存缓存（`< 2 ms`），无需重跑神经网络。
 
 > **重要许可提示 / License Notice**
 >
@@ -24,7 +24,9 @@
 - **实时后期调整**：LRU 内存缓存（16 帧）保存原始逆深度与焦距；调整 `Output Mode`、`Depth Mapping`、`Near Clip`、`Far Clip`、`Gamma`、`Invert`、`Preserve Alpha` 不触发重新推理。
 - **四类输出模式**：`Normalized Z-Depth`、`Inverse Depth (Raw F32)`、`Metric Z Depth (Meters F32)`、`Turbo Colormap`。
 - **自动中英文界面**：优先读取 `%APPDATA%\BAE\preferences.json` 的 `appearance.language`，再回退环境变量（`YZ_DEPTHPRO2_LANG` / `BAE_LANG` / `LC_ALL` / `LC_MESSAGES` / `LANG`）与系统语言，16 个参数与原生窗口全部自动切换中英文。
-- **原生下载进度窗与取消按钮**：首次下载大权重（`L` / `H+`）时自动弹出原生 Win32 进度条，实时显示已下载大小、总大小、下载速度、剩余时间、文件名与保存目录，点击 **取消 / Cancel** 可立即中止并清理 `.part` 临时文件。
+- **首次下载确认与非商业许可提示（v0.1.2）**：缺失模型权重时不再静默自动下载，而是先弹出原生中英文确认框，列出待下载文件、总大小、Apple CDN 来源、SHA-256 校验说明及 Apple `LICENSE_MODEL` 仅限非商业研究声明。点击 **取消 / Cancel** 或在下载中途取消后，不会在后续帧刷新时自动重试；如需重新启用，点击参数 `#15` **清理缓存 / Clear Cache** 或手动放入模型文件即可。
+- **强制 SHA-256 完整性校验（v0.1.2）**：所有 5 个官方 Apple CDN `.pt` 权重均内置真实 SHA-256；下载流写入 `.part` 临时文件并在替换前强校验（失败即删 `.part`），加载既有本地权重前同样校验一次（缓存 `(路径, 大小, mtime)`，无逐帧开销）。
+- **原生下载进度窗与取消按钮**：确认下载后自动弹出原生 Win32 进度条（macOS 发送分段通知），实时显示已下载大小、总大小、下载速度、剩余时间、文件名与保存目录，点击 **取消 / Cancel** 可立即中止并清理 `.part` 临时文件，且不再自动重试。
 - **版本与模型帮助弹窗**：点击效果控件标题栏的 **选项... / Options...** 或参数 `#16` **版本与模型下载... / Version & Downloads...**，查看当前版本、守护进程/GPU 状态、本地 5 个模型权重下载状态、精确存放目录与官方直链，一键打开文件夹、打开下载页或复制全部链接（不会在添加效果时自动弹出）。
 - **单进程保护与看门狗兼容**：不启用 `PF_OutFlag2_SUPPORTS_THREADED_RENDERING`，保证单一 runner 避免显存与 KV-Cache 竞争；首次下载/加载通过实时进度帧与轻量保活脉冲配合 `PF_ABORT` 检查，防止触发宿主 30 秒空闲 CPU 看门狗。
 - **无控制台自动拉起**：通过 `CreateProcessW`（`bInheritHandles = 0` + `CREATE_NO_WINDOW`）后台启动守护进程（不继承宿主管道、不卡死退出），空闲默认 30 分钟自动退出。
@@ -103,14 +105,14 @@ Copy-Item plugin\target\release\depth_pro_2.dll plugin\target\release\DepthPro2.
 <path\to\BAE>\bae-aex-runner.exe try --discover plugin\target\release\DepthPro2.aex
 
 # 生成干净的开源发布包（自动剥离调试符号、重映射路径、排除权重与缓存）
-.\scripts\package_release.ps1 -Version "0.1.1"
+.\scripts\package_release.ps1 -Version "0.1.2"
 ```
 
 ## macOS Apple Silicon (`arm64`) 安装与说明
 
 > **验证状态说明 / Verification Status**
 >
-> macOS `YZDepthPro2.plugin`（纯 Rust 生成 Classic Carbon `.rsrc` 大端 `PiPL`、`ma64` 入口、ad-hoc 签名）及 POSIX 守护进程传输（`fcntl.flock`、`0o600` 文件 `mmap`、下载进度与取消）已通过 GitHub Actions **`macos-15`** CI 与真实 **BAE 0.2.13 `bae-aex-runner`** 自动化验证。Apple Silicon **真机 MPS 推理性能与 `bfloat16`/`float16` 行为**按 Apple 上游实现适配，目前等待实体 Mac 设备实测反馈。
+> macOS `YZDepthPro2.plugin`（纯 Rust 生成 Classic Carbon `.rsrc` 大端 `PiPL`、`ma64` 入口、ad-hoc 签名）及 POSIX 守护进程传输（`fcntl.flock`、`0o600` 文件 `mmap`、`allow_download` 确认门禁、SHA-256 校验、下载进度与取消）由 GitHub Actions **`macos-15`** CI 与真实 **BAE 0.2.15 `bae-aex-runner`** 自动化验证。Apple Silicon **真机 MPS 推理性能与 `bfloat16`/`float16` 行为**按 Apple 上游实现适配，目前等待实体 Mac 设备实测反馈。
 
 ### 1. 环境要求
 
@@ -143,7 +145,7 @@ cd ..
 - 插件目录：`~/Library/Application Support/BAE/Plug-ins/YZDepthPro2/YZDepthPro2.plugin`
 - 日志/配置/状态：`~/Library/Application Support/BAE/DepthPro2/`（`plugin.log`、`config.json`、`daemon.json`、`daemon.lock`、`models/`）
 - 语言缓存刷新：切换 BAE 界面语言后，删除 `~/Library/Caches/BAE/aex-plugins.json` 并重启 BAE。
-- 从源码打包：`bash scripts/package_macos.sh 0.1.1`（输出 `dist/YZ-Depth-Pro2-v0.1.1-macos-arm64.zip` 与 `.sha256`）。
+- 从源码打包：`bash scripts/package_macos.sh 0.1.2`（输出 `dist/YZ-Depth-Pro2-v0.1.2-macos-arm64.zip` 与 `.sha256`）。
 
 ## 插件市场说明 / Marketplace Notes
 

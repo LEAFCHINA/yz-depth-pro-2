@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Build, ad-hoc sign, leak-scan, and package YZ Depth pro2 for macOS Apple Silicon (arm64).
-VERSION="${1:-0.1.1}"
+VERSION="${1:-0.1.2}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 OUTPUT_DIR="${2:-$REPO_ROOT/dist}"

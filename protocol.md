@@ -1,6 +1,6 @@
-# BAE Depth Pro 2 IPC Protocol (v1.1)
+# BAE Depth Pro 2 IPC Protocol (v1.2)
 
-Shared contract between `YZ Depth pro2` (`DepthPro2.aex` on Windows / `YZDepthPro2.plugin` on macOS) and the persistent local daemon (`worker/`). Backward-compatible with Windows v1.
+Shared contract between `YZ Depth pro2` (`DepthPro2.aex` on Windows / `YZDepthPro2.plugin` on macOS) and the persistent local daemon (`worker/`). Adds mandatory `allow_download` confirmation gate and SHA-256 checksum verification (v1.2).
 
 ## 1. Discovery & Single-Instance Lifecycle
 
@@ -133,7 +133,8 @@ Request:
   "frame_index": 0,
   "cache_size": 8,
   "fov_mode": "auto",
-  "manual_focal_px": 0.0
+  "manual_focal_px": 0.0,
+  "allow_download": false
 }
 ```
 
@@ -147,6 +148,27 @@ Field notes:
 - `fov_mode`: `"auto"` | `"manual"`.
   - `"auto"`: estimates focal length using shared `DepthPro2-focal` (23.5M). In `"causal"` mode, the session's estimated `focal_length_px` is cached until the session resets.
   - `"manual"`: skips the FoV estimator and echoes `manual_focal_px` (must be `> 0.0`; if `<= 0.0`, falls back to `"auto"` or returns an error — daemon returns `"error"` when `fov_mode == "manual"` and `manual_focal_px <= 0.0`).
+- `allow_download`: boolean, **defaults to `false`** when omitted.
+  - When `false` and any required checkpoint is missing on disk (and not already loaded in memory), the daemon makes **zero network requests** and immediately replies:
+    ```json
+    {
+      "ok": false,
+      "status": "download_required",
+      "missing": [
+        {
+          "tier": "B",
+          "filename": "depthpro2-b-xb7m9egktw.pt",
+          "expected_bytes": 386124571,
+          "url": "https://ml-site.cdn-apple.com/models/depth-pro-2/depthpro2-b-xb7m9egktw.pt",
+          "sha256": "172a7bf6c3e2078a31b56f47148f861e25961f5bb0247b999fd7bad9f1036aae"
+        }
+      ],
+      "models_dir": "C:\\Users\\...\\AppData\\Local\\BAE\\DepthPro2\\models",
+      "error": "Model weights are not downloaded yet; user confirmation is required before downloading (Apple LICENSE_MODEL: non-commercial research only)."
+    }
+    ```
+  - Only when `allow_download` is `true` does the daemon download missing checkpoints (with `~0.25 s` progress frames and mandatory SHA-256 verification before promoting `.part` to the final path).
+  - Pre-existing local `.pt` files are SHA-256 verified once per `(resolved_path, size, mtime_ns)` before loading; on mismatch, the daemon refuses to load and returns `status: "error"` without deleting the user's file.
 
 Intermediate progress frames (zero or more, emitted every `~0.25 s` during model downloads plus initial `0%` / final `100%` frames, and every `~1 s` during cold model loads when taking `> 1 s`):
 ```json
@@ -247,13 +269,13 @@ After replying, the daemon stops accepting connections, releases the mutex, remo
 
 Weights are stored externally under `%LOCALAPPDATA%\BAE\DepthPro2\models\` (never committed to git or bundled in releases):
 
-| Tier | Checkpoint File | Approx Size |
-| --- | --- | --- |
-| `S` | `depthpro2-s-bgcc6f8bg3.pt` | 97 MB |
-| `B` | `depthpro2-b-xb7m9egktw.pt` | 386 MB |
-| `L` | `depthpro2-l-tegstu7fim.pt` | 1.3 GB |
-| `H+` | `depthpro2-h-eivtm5w7m5.pt` | 3.5 GB |
-| FoV (shared) | `depthpro2-fov-ew55zg4kq7.pt` | 94 MB |
+| Tier | Checkpoint File | Exact Bytes | SHA-256 |
+| --- | --- | ---: | --- |
+| `S` | `depthpro2-s-bgcc6f8bg3.pt` | `97312859` | `23ce46c7b39678e2e9d6983fbcfa2366e0f691ffedc300f6cb3efa082f2fc590` |
+| `B` | `depthpro2-b-xb7m9egktw.pt` | `386124571` | `172a7bf6c3e2078a31b56f47148f861e25961f5bb0247b999fd7bad9f1036aae` |
+| `L` | `depthpro2-l-tegstu7fim.pt` | `1335953363` | `24d717ae51d75a14e3c4c15699c5453129d4e8907cdc53dd756d0d5265f3e769` |
+| `H+` | `depthpro2-h-eivtm5w7m5.pt` | `3488607459` | `ae39cfb7b08539f84db4a1e550761716adffb570d5c9ac3aa43a84a818340a2a` |
+| `FoV` (shared) | `depthpro2-fov-ew55zg4kq7.pt` | `93884773` | `37fd480f30883879bfed412716fc26e6f5fdd1dbc22fe7a3e37fa659a0a817c4` |
 
 Base URL: `https://ml-site.cdn-apple.com/models/depth-pro-2/`
 

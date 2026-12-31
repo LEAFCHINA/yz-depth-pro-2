@@ -12,16 +12,19 @@ from pathlib import Path
 from typing import Any
 
 from .config import (
-    FOV_APPROX_BYTES,
-    FOV_FILENAME,
-    FOV_URL,
     MAX_CACHE_SIZE,
     MAX_CAUSAL_SESSIONS,
     MIN_CACHE_SIZE,
     THIRD_PARTY_SRC,
     TIER_SPECS,
 )
-from .downloads import ProgressFn, ensure_checkpoint
+from .downloads import (
+    CHECKPOINT_SPECS,
+    DownloadRequiredError,
+    ProgressFn,
+    ensure_checkpoint,
+    missing_checkpoints,
+)
 
 LOGGER = logging.getLogger("dp2_worker.engine")
 
@@ -220,13 +223,15 @@ class DepthPro2Engine:
             return self.model
 
         spec = TIER_SPECS[tier]
+        ckpt = CHECKPOINT_SPECS[tier]
         ckpt_path = ensure_checkpoint(
             self.models_dir,
-            spec.filename,
-            spec.url,
+            ckpt.filename,
+            ckpt.url,
             f"depthpro2-{tier.lower()}",
-            spec.approx_bytes,
+            ckpt.expected_bytes,
             tier=tier,
+            expected_sha256=ckpt.sha256,
             on_progress=on_progress,
         )
 
@@ -264,13 +269,15 @@ class DepthPro2Engine:
         if self.fov_model is not None:
             return self.fov_model
 
+        ckpt = CHECKPOINT_SPECS["FoV"]
         ckpt_path = ensure_checkpoint(
             self.models_dir,
-            FOV_FILENAME,
-            FOV_URL,
+            ckpt.filename,
+            ckpt.url,
             "depthpro2-fov",
-            FOV_APPROX_BYTES,
+            ckpt.expected_bytes,
             tier="FoV",
+            expected_sha256=ckpt.sha256,
             on_progress=on_progress,
         )
         if on_progress:
@@ -352,8 +359,11 @@ class DepthPro2Engine:
         cache_size: int = 8,
         fov_mode: str = "auto",
         manual_focal_px: float = 0.0,
+        allow_download: bool = False,
         on_progress: ProgressFn | None = None,
     ) -> InferResult:
+        if tier not in TIER_SPECS:
+            raise ValueError(f"Unsupported tier {tier!r}; choose from {list(TIER_SPECS)}.")
         if temporal_mode not in ("single", "causal"):
             raise ValueError(f"Unsupported temporal_mode {temporal_mode!r}.")
         if fov_mode not in ("auto", "manual"):
@@ -368,8 +378,6 @@ class DepthPro2Engine:
         cache_size = max(MIN_CACHE_SIZE, min(MAX_CACHE_SIZE, int(cache_size)))
         height, width = int(rgb_hwc.shape[0]), int(rgb_hwc.shape[1])
 
-        model = self.ensure_model(tier, on_progress=on_progress)
-
         # Compute target inference dimensions preserving aspect ratio.
         long_side = max(width, height)
         if max_long_side > 0 and long_side > max_long_side:
@@ -378,6 +386,30 @@ class DepthPro2Engine:
             infer_w = max(32, int(round(width * scale)))
         else:
             infer_h, infer_w = height, width
+
+        # Enforce allow_download gate BEFORE unloading existing model or touching network.
+        need_tier_file = not (self.model is not None and self.loaded_tier == tier)
+        existing_sess = self._sessions.get(session_id or "__default__") if temporal_mode == "causal" else None
+        sess_keeps_fov = (
+            existing_sess is not None
+            and existing_sess.tier == tier
+            and existing_sess.infer_hw == (infer_h, infer_w)
+            and existing_sess.cache_size == cache_size
+            and int(frame_index) == existing_sess.last_frame + 1
+            and existing_sess.auto_focal_px is not None
+        )
+        need_fov_file = (fov_mode == "auto") and (self.fov_model is None) and (not sess_keeps_fov)
+        missing = missing_checkpoints(
+            self.models_dir,
+            tier,
+            fov_mode,
+            include_tier=need_tier_file,
+            include_fov=need_fov_file,
+        )
+        if missing and not allow_download:
+            raise DownloadRequiredError(missing, str(self.models_dir))
+
+        model = self.ensure_model(tier, on_progress=on_progress)
 
         sess: CausalSession | None = None
         cache_reset = False

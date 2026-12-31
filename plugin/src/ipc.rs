@@ -1,10 +1,11 @@
 //! Framed TCP IPC client for the persistent local Depth Pro 2 daemon.
-//! Matches `protocol.md` v1 / v1.1 byte-for-byte.
+//! Matches `protocol.md` v1 / v1.1 / v1.2 byte-for-byte.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -14,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::i18n::Lang;
 use crate::log;
 use crate::shm::SharedBuffer;
-use crate::ui::{DownloadProgressWindow, ProgressSnapshot};
+use crate::ui::{ConfirmResult, DownloadProgressWindow, ProgressSnapshot};
 
 const MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 const STARTUP_WAIT: Duration = Duration::from_secs(20);
@@ -28,6 +29,105 @@ static REQ_COUNTER: AtomicU64 = AtomicU64::new(1);
 fn last_spawn_failure() -> &'static Mutex<Option<(Instant, String)>> {
     static STATE: OnceLock<Mutex<Option<(Instant, String)>>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(None))
+}
+
+#[derive(Default)]
+struct DownloadConsent {
+    approved_tiers: HashSet<String>,
+    declined_tiers: HashSet<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrecheckDecision {
+    Proceed { allow_download: bool },
+    Declined,
+}
+
+fn required_tiers(tier: &str, fov_mode: &str) -> Vec<String> {
+    if fov_mode == "manual" {
+        vec![tier.to_owned()]
+    } else {
+        vec![tier.to_owned(), "FoV".to_owned()]
+    }
+}
+
+fn has_local_weights(models_dir: &Path, tiers: &[String]) -> bool {
+    tiers.iter().all(|tier| {
+        let Some(filename) = crate::ui::model_filename_for_tier(tier) else {
+            return false;
+        };
+        std::fs::metadata(models_dir.join(filename))
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false)
+    })
+}
+
+impl DownloadConsent {
+    fn precheck(&mut self, required: &[String], models_dir: &Path) -> PrecheckDecision {
+        let has_declined = required.iter().any(|t| self.declined_tiers.contains(t));
+        if has_declined {
+            // If the user manually placed all required weight files after cancelling, auto-clear.
+            if has_local_weights(models_dir, required) {
+                for t in required {
+                    self.declined_tiers.remove(t);
+                }
+            } else {
+                return PrecheckDecision::Declined;
+            }
+        }
+        let allow_download = required.iter().all(|t| self.approved_tiers.contains(t));
+        PrecheckDecision::Proceed { allow_download }
+    }
+
+    fn mark_approved(&mut self, tiers: &[String]) {
+        for t in tiers {
+            self.declined_tiers.remove(t);
+            self.approved_tiers.insert(t.clone());
+        }
+    }
+
+    fn mark_declined(&mut self, tiers: &[String]) {
+        for t in tiers {
+            self.approved_tiers.remove(t);
+            self.declined_tiers.insert(t.clone());
+        }
+    }
+
+    fn clear_declined(&mut self) -> usize {
+        let n = self.declined_tiers.len();
+        self.declined_tiers.clear();
+        n
+    }
+}
+
+fn consent_state() -> &'static Mutex<DownloadConsent> {
+    static STATE: OnceLock<Mutex<DownloadConsent>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(DownloadConsent::default()))
+}
+
+fn confirm_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+pub fn is_tier_declined(tier: &str) -> bool {
+    consent_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .declined_tiers
+        .contains(tier)
+}
+
+/// Clears cancelled/declined tier flags so automatic download prompts are re-enabled.
+pub fn clear_declined_downloads() -> usize {
+    consent_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear_declined()
+}
+
+fn is_headless_no_prompt() -> bool {
+    std::env::var_os("CI").is_some() || std::env::var_os("YZ_DEPTHPRO2_NO_PROMPT").is_some()
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -78,6 +178,19 @@ struct InferRequest<'a> {
     cache_size: u32,
     fov_mode: &'a str,
     manual_focal_px: f32,
+    allow_download: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct MissingCheckpoint {
+    pub tier: String,
+    pub filename: String,
+    #[serde(default)]
+    pub expected_bytes: u64,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub sha256: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -119,6 +232,9 @@ struct DaemonReply {
     filename: Option<String>,
     #[serde(default)]
     models_dir: Option<String>,
+    // Additive v1.2 download consent metadata:
+    #[serde(default)]
+    missing: Vec<MissingCheckpoint>,
     // Additive ping summary fields (daemon returns `"loaded_tier": null` before first infer):
     #[serde(default)]
     gpu: Option<String>,
@@ -148,6 +264,20 @@ pub struct InferResult {
     pub focal_length_px: f32,
     pub infer_ms: f64,
     pub cache_reset: bool,
+}
+
+pub enum InferOutcome {
+    Ready(InferResult),
+    Declined,
+}
+
+enum AttemptOutcome {
+    Ready(InferResult),
+    DownloadRequired {
+        missing: Vec<MissingCheckpoint>,
+        models_dir: PathBuf,
+    },
+    Declined,
 }
 
 fn daemon_json_path() -> Result<PathBuf, String> {
@@ -730,47 +860,25 @@ pub fn clear_cache(session_id: Option<&str>) {
     let _ = read_frame(&mut stream, deadline, 0, &mut never);
 }
 
-pub fn infer(
+#[allow(clippy::too_many_arguments)]
+fn infer_attempt(
+    state: &DaemonState,
+    shm: &SharedBuffer,
+    shm_name: &str,
+    shm_size: usize,
+    out_offset: usize,
+    pixels: usize,
     spec: &InferSpec<'_>,
-    rgb: &[f32],
+    required: &[String],
+    allow_download: bool,
     abort_check: &mut dyn FnMut() -> bool,
     progress_cb: &mut dyn FnMut(i32, i32, &str),
-) -> Result<InferResult, String> {
-    let pixels = (spec.width as usize)
-        .checked_mul(spec.height as usize)
-        .ok_or("frame pixel count overflow")?;
-    if pixels == 0 || rgb.len() != pixels * 3 {
-        return Err("invalid RGB input buffer size".into());
-    }
-    if spec.width > 8192 || spec.height > 8192 {
-        return Err(format!(
-            "image {}x{} exceeds daemon maximum 8192x8192",
-            spec.width, spec.height
-        ));
-    }
-
-    let state = ensure_daemon(abort_check)?;
-    let req_id = REQ_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let shm_name = crate::shm::alloc_shm_name(req_id);
-    let in_bytes = pixels
-        .checked_mul(12)
-        .ok_or("input shared memory overflow")?;
-    let out_offset = (in_bytes + 63) & !63;
-    let out_bytes = pixels
-        .checked_mul(4)
-        .ok_or("output shared memory overflow")?;
-    let shm_size = out_offset
-        .checked_add(out_bytes)
-        .ok_or("shared memory total overflow")?;
-
-    let mut shm = SharedBuffer::create(&shm_name, shm_size)?;
-    shm.write_f32(0, rgb)?;
-
-    let mut stream = connect(&state, Duration::from_secs(5))?;
+) -> Result<AttemptOutcome, String> {
+    let mut stream = connect(state, Duration::from_secs(5))?;
     let req = InferRequest {
         cmd: "infer",
         token: &state.token,
-        shm_name: &shm_name,
+        shm_name,
         shm_size,
         width: spec.width,
         height: spec.height,
@@ -784,36 +892,73 @@ pub fn infer(
         cache_size: spec.cache_size,
         fov_mode: spec.fov_mode,
         manual_focal_px: spec.manual_focal_px,
+        allow_download,
     };
     write_frame(&mut stream, &req)?;
 
     let started = Instant::now();
     let mut last_progress = started;
     let mut saw_progress = false;
+    let mut active_download_tiers: Vec<String> = required.to_vec();
     // RAII guard ensures the Win32 progress bar closes (or macOS notification finishes) cleanly.
     #[cfg(any(windows, target_os = "macos"))]
     let mut progress_win: Option<DownloadProgressWindow> = None;
 
     loop {
-        let mut cancelled = || {
-            abort_check()
-                || progress_win
+        let user_cancelled_win = || {
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                progress_win
                     .as_ref()
                     .is_some_and(DownloadProgressWindow::is_cancelled)
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                false
+            }
         };
-        if cancelled() {
+        if user_cancelled_win() {
             // Closing `stream` triggers daemon-side download abort + `.part` cleanup.
+            drop(stream);
+            consent_state()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .mark_declined(&active_download_tiers);
+            log::log_line(&format!(
+                "download cancelled by user for {:?}; auto-retry disabled until Clear Cache",
+                active_download_tiers
+            ));
+            return Ok(AttemptOutcome::Declined);
+        }
+        if abort_check() {
             drop(stream);
             return Err("cancelled by user".into());
         }
+        let mut cancelled = || abort_check() || user_cancelled_win();
         let max_wait = if saw_progress {
             MAX_WAIT_WITH_PROGRESS
         } else {
             MAX_WAIT_SILENT
         };
         let deadline = (started + MAX_WAIT_WITH_PROGRESS).min(last_progress + max_wait);
-        let Some(reply) = read_frame(&mut stream, deadline, 8, &mut cancelled)? else {
-            return Err("daemon inference timed out".into());
+        let reply = match read_frame(&mut stream, deadline, 8, &mut cancelled) {
+            Ok(Some(r)) => r,
+            Ok(None) => return Err("daemon inference timed out".into()),
+            Err(e) => {
+                if user_cancelled_win() {
+                    drop(stream);
+                    consent_state()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .mark_declined(&active_download_tiers);
+                    log::log_line(&format!(
+                        "download cancelled by user for {:?}; auto-retry disabled until Clear Cache",
+                        active_download_tiers
+                    ));
+                    return Ok(AttemptOutcome::Declined);
+                }
+                return Err(e);
+            }
         };
         match reply.status.as_str() {
             "progress" => {
@@ -827,6 +972,13 @@ pub fn infer(
                     .filter(|s| !s.is_empty())
                     .unwrap_or(stage);
                 progress_cb(pct, 100, msg);
+
+                if stage == "downloading"
+                    && let Some(t) = reply.tier.as_deref().filter(|s| !s.is_empty())
+                    && !active_download_tiers.iter().any(|x| x == t)
+                {
+                    active_download_tiers.push(t.to_owned());
+                }
 
                 #[cfg(any(windows, target_os = "macos"))]
                 {
@@ -872,6 +1024,17 @@ pub fn infer(
                 // Keep daemon wait alive during slow download/load progress updates.
                 busy_pulse(12);
             }
+            "download_required" => {
+                let models_dir = reply
+                    .models_dir
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(resolve_models_dir);
+                return Ok(AttemptOutcome::DownloadRequired {
+                    missing: reply.missing,
+                    models_dir,
+                });
+            }
             "done" if reply.ok => {
                 #[cfg(target_os = "macos")]
                 if let Some(w) = progress_win.take() {
@@ -890,12 +1053,12 @@ pub fn infer(
                 } else {
                     spec.width.max(spec.height) as f32
                 };
-                return Ok(InferResult {
+                return Ok(AttemptOutcome::Ready(InferResult {
                     inverse_depth: inv,
                     focal_length_px: focal,
                     infer_ms: reply.infer_ms,
                     cache_reset: reply.cache_reset,
-                });
+                }));
             }
             "error" => {
                 let err = reply
@@ -912,6 +1075,178 @@ pub fn infer(
             }
             other => {
                 log::log_line(&format!("unexpected daemon status `{other}`, continuing"));
+            }
+        }
+    }
+}
+
+pub fn infer(
+    spec: &InferSpec<'_>,
+    rgb: &[f32],
+    abort_check: &mut dyn FnMut() -> bool,
+    progress_cb: &mut dyn FnMut(i32, i32, &str),
+) -> Result<InferOutcome, String> {
+    let pixels = (spec.width as usize)
+        .checked_mul(spec.height as usize)
+        .ok_or("frame pixel count overflow")?;
+    if pixels == 0 || rgb.len() != pixels * 3 {
+        return Err("invalid RGB input buffer size".into());
+    }
+    if spec.width > 8192 || spec.height > 8192 {
+        return Err(format!(
+            "image {}x{} exceeds daemon maximum 8192x8192",
+            spec.width, spec.height
+        ));
+    }
+
+    let required = required_tiers(spec.tier, spec.fov_mode);
+    let local_models_dir = resolve_models_dir();
+    let allow_download = match consent_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .precheck(&required, &local_models_dir)
+    {
+        PrecheckDecision::Declined => return Ok(InferOutcome::Declined),
+        PrecheckDecision::Proceed { allow_download } => allow_download,
+    };
+
+    let state = ensure_daemon(abort_check)?;
+    let req_id = REQ_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let shm_name = crate::shm::alloc_shm_name(req_id);
+    let in_bytes = pixels
+        .checked_mul(12)
+        .ok_or("input shared memory overflow")?;
+    let out_offset = (in_bytes + 63) & !63;
+    let out_bytes = pixels
+        .checked_mul(4)
+        .ok_or("output shared memory overflow")?;
+    let shm_size = out_offset
+        .checked_add(out_bytes)
+        .ok_or("shared memory total overflow")?;
+
+    let mut shm = SharedBuffer::create(&shm_name, shm_size)?;
+    shm.write_f32(0, rgb)?;
+
+    match infer_attempt(
+        &state,
+        &shm,
+        &shm_name,
+        shm_size,
+        out_offset,
+        pixels,
+        spec,
+        &required,
+        allow_download,
+        abort_check,
+        progress_cb,
+    )? {
+        AttemptOutcome::Ready(r) => Ok(InferOutcome::Ready(r)),
+        AttemptOutcome::Declined => Ok(InferOutcome::Declined),
+        AttemptOutcome::DownloadRequired {
+            missing,
+            models_dir,
+        } => {
+            let missing_tiers: Vec<String> = if missing.is_empty() {
+                required.clone()
+            } else {
+                missing.iter().map(|m| m.tier.clone()).collect()
+            };
+            let _guard = confirm_lock().lock().unwrap_or_else(|e| e.into_inner());
+            let retry_now = {
+                let st = consent_state().lock().unwrap_or_else(|e| e.into_inner());
+                if missing_tiers.iter().any(|t| st.declined_tiers.contains(t)) {
+                    return Ok(InferOutcome::Declined);
+                }
+                missing_tiers.iter().all(|t| st.approved_tiers.contains(t))
+            };
+            if !retry_now {
+                if is_headless_no_prompt() {
+                    consent_state()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .mark_declined(&missing_tiers);
+                    log::log_line(&format!(
+                        "headless mode: declined automatic download for {:?}",
+                        missing_tiers
+                    ));
+                    return Ok(InferOutcome::Declined);
+                }
+                for m in &missing {
+                    let sha_prefix = &m.sha256[..m.sha256.len().min(12)];
+                    log::log_line(&format!(
+                        "download_required: tier={} file={} bytes={} sha256={}... url={}",
+                        m.tier, m.filename, m.expected_bytes, sha_prefix, m.url
+                    ));
+                }
+                let mut keepalive = || busy_pulse(10);
+                match crate::ui::confirm_model_download(
+                    spec.lang,
+                    &missing,
+                    &models_dir,
+                    abort_check,
+                    &mut keepalive,
+                ) {
+                    ConfirmResult::Approved => {
+                        consent_state()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .mark_approved(&missing_tiers);
+                        log::log_line(&format!(
+                            "user approved download for {:?}",
+                            missing_tiers
+                        ));
+                    }
+                    ConfirmResult::Declined => {
+                        consent_state()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .mark_declined(&missing_tiers);
+                        log::log_line(&format!(
+                            "user declined download for {:?}; auto-retry disabled until Clear Cache",
+                            missing_tiers
+                        ));
+                        return Ok(InferOutcome::Declined);
+                    }
+                    ConfirmResult::Aborted => {
+                        return Err("cancelled by host during download confirmation".into());
+                    }
+                }
+            }
+
+            match infer_attempt(
+                &state,
+                &shm,
+                &shm_name,
+                shm_size,
+                out_offset,
+                pixels,
+                spec,
+                &missing_tiers,
+                true,
+                abort_check,
+                progress_cb,
+            ) {
+                Ok(AttemptOutcome::Ready(r)) => Ok(InferOutcome::Ready(r)),
+                Ok(AttemptOutcome::Declined) => Ok(InferOutcome::Declined),
+                Ok(AttemptOutcome::DownloadRequired { .. }) => {
+                    consent_state()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .mark_declined(&missing_tiers);
+                    Err("daemon still requested download after user approval".into())
+                }
+                Err(e) => {
+                    // Prevent auto-retry storms after a failed/tampered download until Clear Cache.
+                    consent_state()
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .mark_declined(&missing_tiers);
+                    log::log_line(&format!(
+                        "download failed for {:?} ({e}); auto-retry disabled until Clear Cache",
+                        missing_tiers
+                    ));
+                    Err(e)
+                }
             }
         }
     }
@@ -965,5 +1300,100 @@ mod tests {
         assert_eq!(reply.message, None);
         assert_eq!(reply.models_dir, None);
         assert_eq!(reply.pct, 42);
+    }
+
+    #[test]
+    fn download_required_reply_deserializes_missing_checkpoints() {
+        let json = r#"{
+            "ok": false,
+            "status": "download_required",
+            "missing": [
+                {
+                    "tier": "B",
+                    "filename": "depthpro2-b-xb7m9egktw.pt",
+                    "expected_bytes": 386000000,
+                    "url": "https://ml-site.cdn-apple.com/models/depth-pro-2/depthpro2-b-xb7m9egktw.pt",
+                    "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                },
+                {
+                    "tier": "FoV",
+                    "filename": "depthpro2-fov-ew55zg4kq7.pt",
+                    "expected_bytes": 94000000,
+                    "url": "https://ml-site.cdn-apple.com/models/depth-pro-2/depthpro2-fov-ew55zg4kq7.pt",
+                    "sha256": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+                }
+            ],
+            "models_dir": "/tmp/dp2-models",
+            "error": "Model weights are not downloaded yet"
+        }"#;
+        let reply: DaemonReply =
+            serde_json::from_str(json).expect("download_required must deserialize");
+        assert!(!reply.ok);
+        assert_eq!(reply.status, "download_required");
+        assert_eq!(reply.models_dir.as_deref(), Some("/tmp/dp2-models"));
+        assert_eq!(reply.missing.len(), 2);
+        assert_eq!(reply.missing[0].tier, "B");
+        assert_eq!(reply.missing[0].expected_bytes, 386_000_000);
+        assert_eq!(reply.missing[1].tier, "FoV");
+    }
+
+    #[test]
+    fn declined_tier_blocks_retry_without_blocking_other_tiers() {
+        let mut st = DownloadConsent::default();
+        let fake_dir = Path::new("nonexistent-dp2-models-dir");
+        let b_manual = required_tiers("B", "manual");
+        let l_manual = required_tiers("L", "manual");
+        assert_eq!(
+            st.precheck(&b_manual, fake_dir),
+            PrecheckDecision::Proceed {
+                allow_download: false
+            }
+        );
+        st.mark_declined(&b_manual);
+        assert_eq!(st.precheck(&b_manual, fake_dir), PrecheckDecision::Declined);
+        assert_eq!(
+            st.precheck(&l_manual, fake_dir),
+            PrecheckDecision::Proceed {
+                allow_download: false
+            }
+        );
+        // Auto FoV with declined FoV blocks B+FoV too.
+        let b_auto = required_tiers("B", "auto");
+        assert_eq!(st.precheck(&b_auto, fake_dir), PrecheckDecision::Declined);
+    }
+
+    #[test]
+    fn mid_download_cancel_moves_tier_from_approved_to_declined() {
+        let mut st = DownloadConsent::default();
+        let fake_dir = Path::new("nonexistent-dp2-models-dir");
+        let tiers = required_tiers("L", "manual");
+        st.mark_approved(&tiers);
+        assert_eq!(
+            st.precheck(&tiers, fake_dir),
+            PrecheckDecision::Proceed {
+                allow_download: true
+            }
+        );
+        // Simulate mid-download cancellation.
+        st.mark_declined(&tiers);
+        assert!(!st.approved_tiers.contains("L"));
+        assert!(st.declined_tiers.contains("L"));
+        assert_eq!(st.precheck(&tiers, fake_dir), PrecheckDecision::Declined);
+    }
+
+    #[test]
+    fn clear_declined_reenables_download_prompting() {
+        let mut st = DownloadConsent::default();
+        let fake_dir = Path::new("nonexistent-dp2-models-dir");
+        let tiers = required_tiers("H+", "manual");
+        st.mark_declined(&tiers);
+        assert_eq!(st.precheck(&tiers, fake_dir), PrecheckDecision::Declined);
+        assert_eq!(st.clear_declined(), 1);
+        assert_eq!(
+            st.precheck(&tiers, fake_dir),
+            PrecheckDecision::Proceed {
+                allow_download: false
+            }
+        );
     }
 }
