@@ -1,8 +1,11 @@
-"""Windows Named Shared Memory helper for zero-copy float32 pixel transport."""
+"""Cross-platform shared memory helper (Windows named mapping, POSIX file-backed mmap)."""
 
 from __future__ import annotations
 
 import mmap
+import os
+import stat
+import sys
 from contextlib import contextmanager
 from typing import Iterator
 
@@ -22,6 +25,8 @@ def validate_shm_layout(
     """Validate SHM parameters and return ``(in_bytes, out_bytes)``."""
     if not shm_name or not isinstance(shm_name, str):
         raise ValueError("shm_name must be a non-empty string.")
+    if sys.platform != "win32" and not os.path.isabs(shm_name):
+        raise ValueError(f"On POSIX, shm_name must be an absolute file path, got {shm_name!r}.")
     if not (1 <= width <= MAX_IMAGE_DIM and 1 <= height <= MAX_IMAGE_DIM):
         raise ValueError(f"Dimensions {width}x{height} out of bounds [1, {MAX_IMAGE_DIM}].")
     if shm_size <= 0:
@@ -48,12 +53,42 @@ def validate_shm_layout(
 
 @contextmanager
 def open_shared_memory(shm_name: str, shm_size: int) -> Iterator[mmap.mmap]:
-    """Open an existing Windows named pagefile-backed shared memory mapping."""
-    mm = mmap.mmap(-1, shm_size, tagname=shm_name, access=mmap.ACCESS_WRITE)
+    """Open an existing shared memory region (Windows named mapping or POSIX 0600 file mmap)."""
+    if sys.platform == "win32":
+        mm = mmap.mmap(-1, shm_size, tagname=shm_name, access=mmap.ACCESS_WRITE)
+        try:
+            yield mm
+        finally:
+            mm.close()
+        return
+
+    if not os.path.isabs(shm_name):
+        raise ValueError(f"POSIX shm_name must be an absolute path: {shm_name!r}.")
+    if os.path.islink(shm_name):
+        raise PermissionError(f"Refusing to open symlink shared memory path: {shm_name!r}.")
+
+    flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(shm_name, flags)
     try:
-        yield mm
-    finally:
-        mm.close()
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"Shared memory path is not a regular file: {shm_name!r}.")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise PermissionError(f"Shared memory file is not owned by current user: {shm_name!r}.")
+        if st.st_size < shm_size:
+            raise ValueError(
+                f"Shared memory file size ({st.st_size}) is smaller than shm_size ({shm_size})."
+            )
+    except BaseException:
+        os.close(fd)
+        raise
+
+    with os.fdopen(fd, "r+b", closefd=True) as fh:
+        mm = mmap.mmap(fh.fileno(), shm_size, access=mmap.ACCESS_WRITE)
+        try:
+            yield mm
+        finally:
+            mm.close()
 
 
 def read_rgb_f32(mm: mmap.mmap, width: int, height: int, in_offset: int) -> np.ndarray:

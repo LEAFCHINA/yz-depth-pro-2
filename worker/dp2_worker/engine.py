@@ -1,4 +1,4 @@
-"""Depth Pro 2 GPU inference engine with single-tier residency and causal KV cache."""
+"""Depth Pro 2 GPU/MPS/CPU inference engine with single-tier residency and causal KV cache."""
 
 from __future__ import annotations
 
@@ -45,6 +45,47 @@ def _load_state_dict(path: Path) -> dict[str, torch.Tensor]:
         return torch.load(path, map_location="cpu", weights_only=True)
 
 
+def _mps_available() -> bool:
+    return bool(hasattr(torch.backends, "mps") and torch.backends.mps.is_available())
+
+
+def _select_device(requested: str | None) -> torch.device:
+    if requested is None or requested == "auto":
+        if torch.cuda.is_available():
+            return torch.device("cuda")
+        if _mps_available():
+            return torch.device("mps")
+        return torch.device("cpu")
+    if requested == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA device requested, but torch.cuda.is_available() is False.")
+        return torch.device("cuda")
+    if requested == "mps":
+        if not _mps_available():
+            raise RuntimeError("MPS device requested, but torch.backends.mps.is_available() is False.")
+        return torch.device("mps")
+    if requested == "cpu":
+        return torch.device("cpu")
+    raise ValueError(f"Unsupported device {requested!r}; choose auto, cuda, mps, or cpu.")
+
+
+def _select_precision(device: torch.device) -> torch.dtype:
+    if device.type == "cuda":
+        return torch.bfloat16
+    if device.type == "mps":
+        try:
+            a = torch.ones((4, 4), device=device, dtype=torch.bfloat16)
+            b = a @ a
+            if hasattr(torch, "mps"):
+                torch.mps.synchronize()
+            if torch.isfinite(b).all():
+                return torch.bfloat16
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("MPS bfloat16 probe failed (%s); falling back to float16.", exc)
+        return torch.float16
+    return torch.float32
+
+
 @dataclass
 class CausalSession:
     cache: KVCache
@@ -73,11 +114,8 @@ class DepthPro2Engine:
 
     def __init__(self, models_dir: Path, device: str | None = None):
         self.models_dir = models_dir
-        if device is None:
-            self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        else:
-            self.device = torch.device(device)
-        self.precision = torch.bfloat16 if self.device.type == "cuda" else torch.float32
+        self.device = _select_device(device)
+        self.precision = _select_precision(self.device)
 
         self.model: DepthPro2 | None = None
         self.loaded_tier: str | None = None
@@ -95,7 +133,11 @@ class DepthPro2Engine:
             props = torch.cuda.get_device_properties(self.device)
             self.gpu_name = props.name
             self.compute_cap = f"{props.major}.{props.minor}"
-            self.vram_total_mb = props.total_memory // (1024 * 1024)
+            self.vram_total_mb = int(props.total_memory // (1024 * 1024))
+        elif self.device.type == "mps":
+            self.gpu_name = "Apple Silicon (MPS)"
+            self.compute_cap = "mps"
+            self.vram_total_mb = self._mps_total_mb()
         else:
             self.gpu_name = "CPU"
             self.compute_cap = "n/a"
@@ -110,11 +152,43 @@ class DepthPro2Engine:
             self.models_dir,
         )
 
+    def _mps_total_mb(self) -> int:
+        try:
+            if hasattr(torch, "mps") and hasattr(torch.mps, "recommended_max_memory"):
+                return int(torch.mps.recommended_max_memory() // (1024 * 1024))
+        except Exception:  # noqa: BLE001
+            pass
+        return 0
+
+    def _sync_device(self) -> None:
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        elif self.device.type == "mps" and hasattr(torch, "mps"):
+            torch.mps.synchronize()
+
+    def _empty_cache(self) -> None:
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
+        elif self.device.type == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+            torch.mps.empty_cache()
+
     def vram_free_mb(self) -> int:
-        if self.device.type != "cuda":
-            return 0
-        free_b, _ = torch.cuda.mem_get_info(self.device)
-        return int(free_b // (1024 * 1024))
+        if self.device.type == "cuda":
+            free_b, _ = torch.cuda.mem_get_info(self.device)
+            return int(free_b // (1024 * 1024))
+        if self.device.type == "mps":
+            try:
+                if (
+                    hasattr(torch, "mps")
+                    and hasattr(torch.mps, "recommended_max_memory")
+                    and hasattr(torch.mps, "current_allocated_memory")
+                ):
+                    rec = torch.mps.recommended_max_memory()
+                    used = torch.mps.current_allocated_memory()
+                    return int(max(0, rec - used) // (1024 * 1024))
+            except Exception:  # noqa: BLE001
+                pass
+        return 0
 
     def peak_vram_mb(self) -> float:
         if self.device.type != "cuda":
@@ -137,8 +211,7 @@ class DepthPro2Engine:
             self.loaded_tier = None
             self._sessions.clear()
             gc.collect()
-            if self.device.type == "cuda":
-                torch.cuda.empty_cache()
+            self._empty_cache()
 
     def ensure_model(self, tier: str, on_progress: ProgressFn | None = None) -> DepthPro2:
         if tier not in TIER_SPECS:
@@ -177,8 +250,7 @@ class DepthPro2Engine:
         model.load_state_dict(state, strict=True)
         del state
         model = model.to(self.device).eval()
-        if self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
+        self._sync_device()
 
         self.model = model
         self.loaded_tier = tier
@@ -211,8 +283,7 @@ class DepthPro2Engine:
         fov_model.load_state_dict(state, strict=True)
         del state
         fov_model = fov_model.to(self.device).eval()
-        if self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
+        self._sync_device()
 
         self.fov_model = fov_model
         LOGGER.info("Loaded FoV estimator in %.1f ms", (time.perf_counter() - t0) * 1000.0)
@@ -224,8 +295,8 @@ class DepthPro2Engine:
             self._sessions.clear()
         else:
             cleared = 1 if self._sessions.pop(session_id, None) is not None else 0
-        if cleared and self.device.type == "cuda":
-            torch.cuda.empty_cache()
+        if cleared:
+            self._empty_cache()
         return cleared
 
     def _get_or_reset_session(
@@ -254,8 +325,8 @@ class DepthPro2Engine:
         while len(self._sessions) >= MAX_CAUSAL_SESSIONS:
             self._sessions.popitem(last=False)
             evicted = True
-        if evicted and self.device.type == "cuda":
-            torch.cuda.empty_cache()
+        if evicted:
+            self._empty_cache()
 
         sess = CausalSession(
             cache=KVCache(window=cache_size),
@@ -298,11 +369,6 @@ class DepthPro2Engine:
         height, width = int(rgb_hwc.shape[0]), int(rgb_hwc.shape[1])
 
         model = self.ensure_model(tier, on_progress=on_progress)
-        fov_model = None
-        if fov_mode == "auto":
-            # Skip downloading/loading FoV only if causal session already cached it;
-            # determine session key first after computing infer_hw.
-            pass
 
         # Compute target inference dimensions preserving aspect ratio.
         long_side = max(width, height)
@@ -321,21 +387,23 @@ class DepthPro2Engine:
                 sid, tier, (infer_h, infer_w), int(frame_index), cache_size
             )
 
+        fov_model = None
         need_fov = fov_mode == "auto" and (sess is None or sess.auto_focal_px is None)
         if need_fov:
             fov_model = self.ensure_fov_model(on_progress=on_progress)
 
-        if self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
+        self._sync_device()
         t0 = time.perf_counter()
 
-        # Sanitize input RGB [0, 1] and move to GPU as (1, 3, H, W).
+        # Sanitize input RGB [0, 1] and move to device as (1, 3, H, W).
         x = torch.from_numpy(rgb_hwc).to(device=self.device, dtype=torch.float32, non_blocking=False)
         x = torch.nan_to_num(x, nan=0.0, posinf=1.0, neginf=0.0).clamp_(0.0, 1.0)
         x = x.permute(2, 0, 1).unsqueeze(0).contiguous()
 
         if (infer_h, infer_w) != (height, width):
-            x = F.interpolate(x, size=(infer_h, infer_w), mode="bilinear", align_corners=False, antialias=True)
+            x = F.interpolate(
+                x, size=(infer_h, infer_w), mode="bilinear", align_corners=False, antialias=True
+            )
 
         x = (x - self._mean) / self._std
 
@@ -373,8 +441,7 @@ class DepthPro2Engine:
         inv_max = float(inv.max().item())
         inv_np = inv.contiguous().cpu().numpy().astype("<f4", copy=False)
 
-        if self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
+        self._sync_device()
         infer_ms = (time.perf_counter() - t0) * 1000.0
 
         return InferResult(
@@ -394,5 +461,4 @@ class DepthPro2Engine:
         if self.fov_model is not None:
             self.fov_model = None
             gc.collect()
-            if self.device.type == "cuda":
-                torch.cuda.empty_cache()
+            self._empty_cache()

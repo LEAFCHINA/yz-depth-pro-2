@@ -1,9 +1,10 @@
-"""Integration tests for the BAE Depth Pro 2 persistent Windows GPU daemon."""
+"""Integration tests for the BAE Depth Pro 2 persistent Windows/macOS daemon."""
 
 from __future__ import annotations
 
 import ctypes
 import json
+import mmap
 import os
 import socket
 import subprocess
@@ -69,6 +70,57 @@ def win_shm(name: str, size: int) -> Iterator[ctypes.c_void_p]:
     finally:
         kernel32.UnmapViewOfFile(ptr)
         kernel32.CloseHandle(hmap)
+
+
+class _ShmRegion:
+    def __init__(self, name: str, write_fn, read_fn):
+        self.name = name
+        self._write_fn = write_fn
+        self._read_fn = read_fn
+
+    def write(self, offset: int, data: bytes) -> None:
+        self._write_fn(offset, data)
+
+    def read(self, offset: int, size: int) -> bytes:
+        return self._read_fn(offset, size)
+
+
+@contextmanager
+def client_shm(tmp_dir: Path, tag: str, size: int) -> Iterator[_ShmRegion]:
+    """Create a cross-platform SHM region matching protocol.md v1.1."""
+    if sys.platform == "win32":
+        name = f"Local\\bae_dp2_{tag}_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        with win_shm(name, size) as ptr:
+            base = ptr if isinstance(ptr, int) else int(ptr.value)
+
+            def _w(off: int, data: bytes) -> None:
+                ctypes.memmove(base + off, data, len(data))
+
+            def _r(off: int, n: int) -> bytes:
+                return ctypes.string_at(base + off, n)
+
+            yield _ShmRegion(name, _w, _r)
+        return
+
+    path = tmp_dir / f"bae_dp2_{tag}_{os.getpid()}_{uuid.uuid4().hex[:8]}.shm"
+    flags = os.O_CREAT | os.O_EXCL | os.O_RDWR
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        os.ftruncate(fd, size)
+        with os.fdopen(fd, "r+b", closefd=True) as fh:
+            mm = mmap.mmap(fh.fileno(), size, access=mmap.ACCESS_WRITE)
+            try:
+                def _w(off: int, data: bytes) -> None:
+                    mm[off : off + len(data)] = data
+
+                def _r(off: int, n: int) -> bytes:
+                    return bytes(mm[off : off + n])
+
+                yield _ShmRegion(str(path), _w, _r)
+            finally:
+                mm.close()
+    finally:
+        path.unlink(missing_ok=True)
 
 
 def make_synthetic_corridor(height: int, width: int, shift_px: float = 0.0) -> np.ndarray:
@@ -202,6 +254,29 @@ def _assert_valid_depth(out: np.ndarray, resp: dict[str, Any], expected_hw: tupl
     assert near_med > sky_med, f"Depth ordering inverted: near={near_med:.4f} <= sky={sky_med:.4f}"
 
 
+def _has_cuda_and_models() -> bool:
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+    mdir = default_models_dir()
+    return all(
+        (mdir / fn).is_file()
+        for fn in (
+            "depthpro2-s-bgcc6f8bg3.pt",
+            "depthpro2-b-xb7m9egktw.pt",
+            "depthpro2-fov-ew55zg4kq7.pt",
+        )
+    )
+
+
+@pytest.mark.skipif(
+    not _has_cuda_and_models() and os.environ.get("DP2_RUN_CPU_INFER") != "1",
+    reason="Requires CUDA GPU + pre-downloaded S/B/FoV checkpoints (or DP2_RUN_CPU_INFER=1).",
+)
 def test_daemon_end_to_end_gpu_shm(tmp_path: Path) -> None:
     models_dir = default_models_dir()
     state_file = tmp_path / "daemon.json"
@@ -409,6 +484,7 @@ def test_daemon_end_to_end_gpu_shm(tmp_path: Path) -> None:
             proc.wait(timeout=10)
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="pythonw.exe is Windows-only.")
 def test_pythonw_headless_launch_and_shutdown(tmp_path: Path) -> None:
     pythonw = Path(sys.executable).with_name("pythonw.exe")
     assert pythonw.is_file(), f"pythonw.exe missing next to {sys.executable}"
@@ -583,15 +659,14 @@ def test_download_progress_fields_and_cancel(tmp_path: Path) -> None:
             in_bytes = h * w * 3 * 4
             out_offset = align64(in_bytes)
             shm_size = out_offset + h * w * 4
-            shm_name = f"Local\\bae_dp2_cancel_{os.getpid()}_{uuid.uuid4().hex[:8]}"
 
-            with win_shm(shm_name, shm_size) as ptr:
+            with client_shm(tmp_path, "cancel", shm_size) as shm:
                 rgb = np.zeros((h, w, 3), dtype="<f4")
-                ctypes.memmove(ptr, rgb.tobytes(), in_bytes)
+                shm.write(0, rgb.tobytes())
                 req = {
                     "cmd": "infer",
                     "token": state["token"],
-                    "shm_name": shm_name,
+                    "shm_name": shm.name,
                     "shm_size": shm_size,
                     "width": w,
                     "height": h,
@@ -640,3 +715,120 @@ def test_download_progress_fields_and_cancel(tmp_path: Path) -> None:
                 proc.terminate()
                 proc.wait(timeout=10)
 
+
+
+def test_shm_and_single_instance_lock_protocol(tmp_path: Path) -> None:
+    """Cross-platform protocol test (runs on macOS CI & Windows without CUDA or weights)."""
+    from dp2_worker.daemon import SingleInstanceLock
+    from dp2_worker.shm import (
+        open_shared_memory,
+        read_rgb_f32,
+        validate_shm_layout,
+        write_inv_depth_f32,
+    )
+
+    # SHM layout validation rules.
+    w, h = 16, 12
+    in_bytes = w * h * 3 * 4
+    out_offset = align64(in_bytes)
+    shm_size = out_offset + w * h * 4
+    dummy_name = r"Local\bae_dp2_val" if sys.platform == "win32" else str(tmp_path / "val.shm")
+    assert validate_shm_layout(dummy_name, shm_size, w, h, 0, out_offset) == (in_bytes, w * h * 4)
+    with pytest.raises(ValueError):
+        validate_shm_layout(dummy_name, shm_size, w, h, 0, 16)  # unaligned out_offset
+    with pytest.raises(ValueError):
+        validate_shm_layout(dummy_name, shm_size, w, h, 0, 64)  # overlaps input
+    with pytest.raises(ValueError):
+        validate_shm_layout(dummy_name, shm_size - 1, w, h, 0, out_offset)  # truncated
+    if sys.platform != "win32":
+        with pytest.raises(ValueError):
+            validate_shm_layout("relative/bad.shm", shm_size, w, h, 0, out_offset)
+
+    # Real SHM read/write roundtrip (Windows named mapping or POSIX 0o600 file mmap).
+    rng = np.random.default_rng(7)
+    rgb = rng.random((h, w, 3), dtype=np.float32)
+    inv = rng.random((h, w), dtype=np.float32)
+    with client_shm(tmp_path, "roundtrip", shm_size) as shm:
+        shm.write(0, rgb.astype("<f4").tobytes())
+        with open_shared_memory(shm.name, shm_size) as mm:
+            got_rgb = read_rgb_f32(mm, w, h, 0)
+            np.testing.assert_array_equal(got_rgb, rgb)
+            write_inv_depth_f32(mm, inv, out_offset)
+        got_inv = np.frombuffer(shm.read(out_offset, w * h * 4), dtype="<f4").reshape(h, w)
+        np.testing.assert_array_equal(got_inv, inv)
+        if sys.platform != "win32":
+            link = tmp_path / "sym.shm"
+            link.symlink_to(shm.name)
+            with pytest.raises(PermissionError):
+                with open_shared_memory(str(link), shm_size):
+                    pass
+
+    # In-process single-instance lock check (Win32 mutex or POSIX flock).
+    lock_file = tmp_path / "direct.lock"
+    mutex_name = f"Local\\BAE_DepthPro2_Direct_{uuid.uuid4().hex[:12]}"
+    l1 = SingleInstanceLock(mutex_name, lock_file)
+    l2 = SingleInstanceLock(mutex_name, lock_file)
+    assert l1.acquire() is True
+    try:
+        assert l2.acquire() is False
+    finally:
+        l1.release()
+    assert l2.acquire() is True
+    l2.release()
+
+    # Real daemon subprocess lifecycle on CPU (zero weight downloads).
+    state_file = tmp_path / "proto_daemon.json"
+    lock_daemon = tmp_path / "proto_daemon.lock"
+    log_file = tmp_path / "proto_worker.log"
+    daemon_mutex = f"Local\\BAE_DepthPro2_Proto_{uuid.uuid4().hex[:12]}"
+    empty_models = tmp_path / "empty_models"
+    empty_models.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        sys.executable,
+        str(WORKER_DIR / "start_worker.py"),
+        "--state-file",
+        str(state_file),
+        "--models-dir",
+        str(empty_models),
+        "--log-file",
+        str(log_file),
+        "--mutex-name",
+        daemon_mutex,
+        "--lock-file",
+        str(lock_daemon),
+        "--device",
+        "cpu",
+        "--idle-timeout",
+        "60",
+    ]
+    proc = subprocess.Popen(cmd, cwd=str(WORKER_DIR))
+    try:
+        state = wait_for_state(state_file, timeout_s=20.0)
+        dup = subprocess.run(cmd, cwd=str(WORKER_DIR), timeout=20, check=False)
+        assert dup.returncode == 0
+        assert json.loads(state_file.read_text(encoding="utf-8"))["pid"] == state["pid"]
+
+        _, unauth = rpc(state, {"cmd": "ping", "token": "0" * 32})
+        assert unauth["ok"] is False and unauth["error"] == "unauthorized"
+
+        _, ping = rpc(state, {"cmd": "ping", "token": state["token"]})
+        assert ping["ok"] is True
+        assert ping["version"] == 1
+        assert ping["device"] == "cpu"
+        assert ping["loaded_tier"] is None
+        assert ping["available_tiers"] == ["S", "B", "L", "H+"]
+        assert ping["downloaded_tiers"] == []
+        assert ping["fov_downloaded"] is False
+        assert ping["busy"] is False
+
+        _, cc = rpc(state, {"cmd": "clear_cache", "token": state["token"], "session_id": None})
+        assert cc["ok"] is True and cc["cleared_sessions"] == 0
+
+        _, sd = rpc(state, {"cmd": "shutdown", "token": state["token"]})
+        assert sd["ok"] is True
+        assert proc.wait(timeout=15) == 0
+        assert not state_file.exists()
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=10)

@@ -1,5 +1,5 @@
 //! Framed TCP IPC client for the persistent local Depth Pro 2 daemon.
-//! Matches `protocol.md` v1 byte-for-byte.
+//! Matches `protocol.md` v1 / v1.1 byte-for-byte.
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -153,7 +153,7 @@ pub struct InferResult {
 fn daemon_json_path() -> Result<PathBuf, String> {
     log::app_data_dir()
         .map(|d| d.join("daemon.json"))
-        .ok_or_else(|| "LOCALAPPDATA is not set".into())
+        .ok_or_else(|| "app data directory is not set".into())
 }
 
 fn read_daemon_state() -> Option<DaemonState> {
@@ -216,14 +216,47 @@ fn dll_dir() -> Option<PathBuf> {
     path.parent().map(PathBuf::from)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn dll_dir() -> Option<PathBuf> {
+    use std::ffi::{CStr, c_void};
+    use std::path::Path;
+
+    let mut info = libc::Dl_info {
+        dli_fname: std::ptr::null(),
+        dli_fbase: std::ptr::null_mut(),
+        dli_sname: std::ptr::null(),
+        dli_saddr: std::ptr::null_mut(),
+    };
+    let anchor = dll_dir as *const () as *const c_void;
+    // SAFETY: Querying the loaded dylib path containing this function symbol.
+    if unsafe { libc::dladdr(anchor, &mut info) } == 0 || info.dli_fname.is_null() {
+        return None;
+    }
+    // SAFETY: dli_fname is a valid NUL-terminated path supplied by dyld.
+    let fname = unsafe { CStr::from_ptr(info.dli_fname) }.to_str().ok()?;
+    Path::new(fname).parent().map(PathBuf::from)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn dll_dir() -> Option<PathBuf> {
     None
 }
 
 fn is_valid_worker_dir(dir: &std::path::Path) -> bool {
-    dir.join(".venv").join("Scripts").join("pythonw.exe").is_file()
-        && dir.join("start_worker.pyw").is_file()
+    #[cfg(windows)]
+    {
+        dir.join(".venv")
+            .join("Scripts")
+            .join("pythonw.exe")
+            .is_file()
+            && dir.join("start_worker.pyw").is_file()
+    }
+    #[cfg(not(windows))]
+    {
+        let py = dir.join(".venv").join("bin").join("python3");
+        let py_alt = dir.join(".venv").join("bin").join("python");
+        (py.is_file() || py_alt.is_file()) && dir.join("start_worker.py").is_file()
+    }
 }
 
 fn locate_worker_dir(cfg: Option<&PluginConfig>) -> Result<PathBuf, String> {
@@ -253,9 +286,20 @@ fn locate_worker_dir(cfg: Option<&PluginConfig>) -> Result<PathBuf, String> {
             return Ok(dir);
         }
     }
-    Err(
-        "YZ Depth pro2 worker not found; run scripts/install.ps1 or set DEPTHPRO2_WORKER_DIR".into(),
-    )
+    #[cfg(target_os = "macos")]
+    {
+        Err(
+            "YZ Depth pro2 worker not found; run scripts/install.sh or set DEPTHPRO2_WORKER_DIR"
+                .into(),
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(
+            "YZ Depth pro2 worker not found; run scripts/install.ps1 or set DEPTHPRO2_WORKER_DIR"
+                .into(),
+        )
+    }
 }
 
 fn connect(state: &DaemonState, timeout: Duration) -> Result<TcpStream, String> {
@@ -369,11 +413,16 @@ fn ping_state(state: &DaemonState) -> bool {
 pub fn quick_ping_summary() -> Option<DaemonSummary> {
     let state = read_daemon_state()?;
     let r = ping_reply(&state, Duration::from_millis(300))?;
+    let default_gpu = if cfg!(target_os = "macos") {
+        "Apple Silicon (MPS)"
+    } else {
+        "CUDA"
+    };
     Some(DaemonSummary {
         gpu: r
             .gpu
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "CUDA".to_owned()),
+            .unwrap_or_else(|| default_gpu.to_owned()),
         vram_free_mb: r.vram_free_mb,
         loaded_tier: r.loaded_tier.unwrap_or_default(),
     })
@@ -386,7 +435,7 @@ struct SpawnedProcess {
 
 #[cfg(windows)]
 impl SpawnedProcess {
-    fn try_wait(&self) -> Option<u32> {
+    fn try_wait(&mut self) -> Option<u32> {
         use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
         use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
 
@@ -525,19 +574,86 @@ fn spawn_worker() -> Result<SpawnedProcess, String> {
     })
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+struct SpawnedProcess {
+    child: std::process::Child,
+}
+
+#[cfg(target_os = "macos")]
+impl SpawnedProcess {
+    fn try_wait(&mut self) -> Option<u32> {
+        match self.child.try_wait() {
+            Ok(Some(status)) => Some(status.code().unwrap_or(1) as u32),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_worker() -> Result<SpawnedProcess, String> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let cfg = read_config();
+    let worker_dir = locate_worker_dir(cfg.as_ref())?;
+    let py3 = worker_dir.join(".venv").join("bin").join("python3");
+    let python = if py3.is_file() {
+        py3
+    } else {
+        worker_dir.join(".venv").join("bin").join("python")
+    };
+    let script = worker_dir.join("start_worker.py");
+
+    let mut cmd = Command::new(&python);
+    cmd.arg(&script)
+        .current_dir(&worker_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(models_dir) = cfg
+        .as_ref()
+        .and_then(|c| c.models_dir.as_deref())
+        .filter(|s| !s.trim().is_empty())
+    {
+        cmd.arg("--models-dir").arg(models_dir);
+    }
+    log::log_line(&format!(
+        "spawning macOS daemon (detached, FD_CLOEXEC): {} {}",
+        python.display(),
+        script.display()
+    ));
+
+    // SAFETY: pre_exec only calls async-signal-safe libc::setsid and libc::fcntl.
+    // Setting FD_CLOEXEC (instead of close) preserves Rust's internal CLOEXEC exec-error
+    // pipe while guaranteeing zero inherited bae-aex-runner pipes survive execve.
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::setsid();
+            for fd in 3..1024 {
+                let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            Ok(())
+        });
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn `{}` failed: {e}", python.display()))?;
+    Ok(SpawnedProcess { child })
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 struct SpawnedProcess;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 impl SpawnedProcess {
-    fn try_wait(&self) -> Option<u32> {
+    fn try_wait(&mut self) -> Option<u32> {
         None
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn spawn_worker() -> Result<SpawnedProcess, String> {
-    Err("worker auto-spawn is only supported on Windows".into())
+    Err("worker auto-spawn is only supported on Windows and macOS".into())
 }
 
 fn ensure_daemon(abort_check: &mut dyn FnMut() -> bool) -> Result<DaemonState, String> {
@@ -555,7 +671,7 @@ fn ensure_daemon(abort_check: &mut dyn FnMut() -> bool) -> Result<DaemonState, S
     {
         return Err(msg);
     }
-    let child = match spawn_worker() {
+    let mut child = match spawn_worker() {
         Ok(c) => c,
         Err(e) => {
             *last_spawn_failure().lock().unwrap_or_else(|e| e.into_inner()) =
@@ -635,7 +751,7 @@ pub fn infer(
 
     let state = ensure_daemon(abort_check)?;
     let req_id = REQ_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let shm_name = format!("Local\\bae_dp2_{}_{}", std::process::id(), req_id);
+    let shm_name = crate::shm::alloc_shm_name(req_id);
     let in_bytes = pixels
         .checked_mul(12)
         .ok_or("input shared memory overflow")?;
@@ -674,8 +790,8 @@ pub fn infer(
     let started = Instant::now();
     let mut last_progress = started;
     let mut saw_progress = false;
-    // RAII guard ensures the Win32 modeless progress bar closes on done, error, or cancel.
-    #[cfg(windows)]
+    // RAII guard ensures the Win32 progress bar closes (or macOS notification finishes) cleanly.
+    #[cfg(any(windows, target_os = "macos"))]
     let mut progress_win: Option<DownloadProgressWindow> = None;
 
     loop {
@@ -716,7 +832,7 @@ pub fn infer(
                     .unwrap_or(stage);
                 progress_cb(pct, 100, msg);
 
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 {
                     if stage == "downloading" {
                         let snap = ProgressSnapshot {
@@ -732,18 +848,28 @@ pub fn infer(
                             models_dir: reply
                                 .models_dir
                                 .filter(|s| !s.is_empty())
-                                .unwrap_or_else(|| resolve_models_dir().to_string_lossy().into_owned()),
+                                .unwrap_or_else(|| {
+                                    resolve_models_dir().to_string_lossy().into_owned()
+                                }),
                             message: msg.to_owned(),
                         };
                         match &progress_win {
                             Some(w) => w.update(snap),
                             None => {
-                                progress_win = Some(DownloadProgressWindow::open(spec.lang, snap, None));
+                                progress_win =
+                                    Some(DownloadProgressWindow::open(spec.lang, snap, None));
                             }
                         }
                     } else {
-                        // Download finished; close progress bar before model load completes.
-                        progress_win = None;
+                        // Download finished; close progress bar / notify completion before load ends.
+                        #[cfg(target_os = "macos")]
+                        if let Some(w) = progress_win.take() {
+                            w.finish();
+                        }
+                        #[cfg(windows)]
+                        {
+                            progress_win = None;
+                        }
                     }
                 }
 
@@ -751,6 +877,10 @@ pub fn infer(
                 busy_pulse(12);
             }
             "done" if reply.ok => {
+                #[cfg(target_os = "macos")]
+                if let Some(w) = progress_win.take() {
+                    w.finish();
+                }
                 #[cfg(windows)]
                 drop(progress_win.take());
                 let mut inv = shm.read_f32(out_offset, pixels)?;

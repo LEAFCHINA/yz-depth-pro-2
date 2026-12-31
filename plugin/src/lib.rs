@@ -6,6 +6,7 @@
 pub mod i18n;
 mod ipc;
 mod log;
+pub mod macos_pipl;
 mod params;
 mod postprocess;
 mod shm;
@@ -25,16 +26,16 @@ const fn pack_ae_version(major: u32, minor: u32, bug: u32, stage: u32, build: u3
     (major << 19) | (minor << 15) | (bug << 11) | (stage << 9) | build
 }
 
-// Must match plugin/build.rs identically!
-const EFFECT_VERSION: u32 = pack_ae_version(0, 1, 0, 3, 1);
+// Must match plugin/build.rs and plugin/src/macos_pipl.rs identically!
+pub(crate) const EFFECT_VERSION: u32 = pack_ae_version(0, 1, 1, 3, 1);
 // PF_OutFlag_I_DO_DIALOG enables Header "Options..." / "选项..." button.
 // PF_OutFlag_SEND_DO_DIALOG is intentionally OMITTED so it never auto-opens on apply.
-const OUT_FLAGS: ae::PF_OutFlags = (ae::PF_OutFlag_I_DO_DIALOG
+pub(crate) const OUT_FLAGS: ae::PF_OutFlags = (ae::PF_OutFlag_I_DO_DIALOG
     | ae::PF_OutFlag_DISPLAY_ERROR_MESSAGE
     | ae::PF_OutFlag_DEEP_COLOR_AWARE) as ae::PF_OutFlags;
 // PF_OutFlag2_SUPPORTS_THREADED_RENDERING is intentionally UNSET (0) so BAE uses
 // a single runner per effect (avoiding KV-cache / GPU context races).
-const OUT_FLAGS2: ae::PF_OutFlags2 = (ae::PF_OutFlag2_SUPPORTS_SMART_RENDER
+pub(crate) const OUT_FLAGS2: ae::PF_OutFlags2 = (ae::PF_OutFlag2_SUPPORTS_SMART_RENDER
     | ae::PF_OutFlag2_FLOAT_COLOR_AWARE) as ae::PF_OutFlags2;
 
 const CHECKOUT_ID_PROBE: ae::A_long = 1;
@@ -385,7 +386,7 @@ unsafe fn dispatch(
         c if c == ae::PF_Cmd_ABOUT as u32 => {
             write_return_msg(
                 out_data,
-                "YZ Depth pro2 v0.1.0 (YZ Tools)\rMonocular & causal video depth plug-in.\rPlug-in code: MIT. BYO Weights: Apple Research Model License (non-commercial).",
+                "YZ Depth pro2 v0.1.1 (YZ Tools)\rMonocular & causal video depth plug-in.\rPlug-in code: MIT. BYO Weights: Apple Research Model License (non-commercial).",
             );
             ae::PF_Err_NONE as ae::PF_Err
         }

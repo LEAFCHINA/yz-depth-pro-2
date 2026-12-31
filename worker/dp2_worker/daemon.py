@@ -1,4 +1,4 @@
-"""Single-instance localhost TCP daemon with Windows named mutex and SHM IPC."""
+"""Single-instance localhost TCP daemon with cross-platform lock and SHM IPC."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ from .config import (
     MUTEX_NAME,
     PROTOCOL_VERSION,
     WORKER_DIR,
+    default_lock_file,
     default_log_file,
     default_models_dir,
     default_state_file,
@@ -38,15 +39,22 @@ LOGGER = logging.getLogger("dp2_worker.daemon")
 _ERROR_ALREADY_EXISTS = 183
 
 
-class WindowsMutex:
-    """Windows named mutex guard for single-instance daemon enforcement."""
+class SingleInstanceLock:
+    """Single-instance guard: Win32 named mutex on Windows, fcntl.flock lockfile on POSIX."""
 
-    def __init__(self, name: str):
-        self.name = name
-        self.handle: int | None = None
+    def __init__(self, mutex_name: str, lock_file: Path):
+        self.name = mutex_name
+        self.lock_file = lock_file
+        self._handle: int | None = None
+        self._fd: int | None = None
         self.already_exists = False
 
     def acquire(self) -> bool:
+        if sys.platform == "win32":
+            return self._acquire_windows()
+        return self._acquire_posix()
+
+    def _acquire_windows(self) -> bool:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
         kernel32.CreateMutexW.restype = ctypes.c_void_p
@@ -60,19 +68,53 @@ class WindowsMutex:
             kernel32.CloseHandle(handle)
             self.already_exists = True
             return False
-        self.handle = handle
+        self._handle = handle
+        return True
+
+    def _acquire_posix(self) -> bool:
+        import fcntl
+
+        self.lock_file.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(self.lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            self.already_exists = True
+            return False
+        except OSError:
+            os.close(fd)
+            raise
+        try:
+            os.ftruncate(fd, 0)
+            os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        except OSError:
+            pass
+        self._fd = fd
         return True
 
     def release(self) -> None:
-        if self.handle:
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.ReleaseMutex.argtypes = [ctypes.c_void_p]
-            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        if sys.platform == "win32":
+            if self._handle:
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel32.ReleaseMutex.argtypes = [ctypes.c_void_p]
+                kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+                try:
+                    kernel32.ReleaseMutex(self._handle)
+                finally:
+                    kernel32.CloseHandle(self._handle)
+                    self._handle = None
+            return
+
+        if self._fd is not None:
+            import fcntl
+
+            fd = self._fd
+            self._fd = None
             try:
-                kernel32.ReleaseMutex(self.handle)
+                fcntl.flock(fd, fcntl.LOCK_UN)
             finally:
-                kernel32.CloseHandle(self.handle)
-                self.handle = None
+                os.close(fd)
 
 
 class _LoadingHeartbeat:
@@ -160,13 +202,15 @@ class DepthPro2Daemon:
         state_file: Path,
         models_dir: Path,
         mutex_name: str = MUTEX_NAME,
+        lock_file: Path | None = None,
         idle_timeout_s: float = DEFAULT_IDLE_TIMEOUT_S,
         port: int = 0,
         device: str | None = None,
     ):
         self.state_file = state_file
         self.models_dir = models_dir
-        self.mutex = WindowsMutex(mutex_name)
+        resolved_lock = lock_file or (state_file.parent / "daemon.lock" if state_file else default_lock_file())
+        self.lock = SingleInstanceLock(mutex_name, resolved_lock)
         self.idle_timeout_s = float(idle_timeout_s)
         self.port = int(port)
         self.device_override = device
@@ -177,7 +221,7 @@ class DepthPro2Daemon:
         self._busy_lock = threading.Lock()
         self._active_infers = 0
         self._last_activity = time.monotonic()
-        self._engine: DepthPro2Engine | None = None
+        self._engine: Any = None
         self._server_sock: socket.socket | None = None
 
     def _touch(self) -> None:
@@ -350,13 +394,14 @@ class DepthPro2Daemon:
             self._touch()
 
     def run(self) -> int:
-        if not self.mutex.acquire():
-            LOGGER.info("Another daemon instance already holds %s; exiting.", self.mutex.name)
+        if not self.lock.acquire():
+            guard = self.lock.name if sys.platform == "win32" else str(self.lock.lock_file)
+            LOGGER.info("Another daemon instance already holds %s; exiting.", guard)
             return 0
 
         try:
             self.models_dir.mkdir(parents=True, exist_ok=True)
-            # Defer torch/timm import until after mutex acquisition so duplicate launches exit fast
+            # Defer torch/timm import until after lock acquisition so duplicate launches exit fast
             # and import errors are always recorded in worker.log under pythonw.exe.
             from .engine import DepthPro2Engine
 
@@ -424,7 +469,7 @@ class DepthPro2Daemon:
             if self._engine is not None:
                 self._engine.shutdown()
             _remove_owned_state_file(self.state_file, os.getpid())
-            self.mutex.release()
+            self.lock.release()
             LOGGER.info("Daemon exited cleanly (pid=%d).", os.getpid())
 
 
@@ -444,18 +489,21 @@ def configure_logging(log_file: Path, verbose: bool = False) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="BAE Depth Pro 2 persistent GPU daemon.")
+    parser = argparse.ArgumentParser(description="BAE Depth Pro 2 persistent GPU/MPS daemon.")
     parser.add_argument("--state-file", type=Path, default=default_state_file())
     parser.add_argument("--models-dir", type=Path, default=default_models_dir())
     parser.add_argument("--log-file", type=Path, default=None)
     parser.add_argument("--mutex-name", type=str, default=MUTEX_NAME)
+    parser.add_argument("--lock-file", type=Path, default=None)
     parser.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT_S)
     parser.add_argument("--port", type=int, default=0)
-    parser.add_argument("--device", type=str, default=None, choices=("cuda", "cpu"))
+    parser.add_argument("--device", type=str, default=None, choices=("auto", "cuda", "mps", "cpu"))
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
 
-    log_file = args.log_file or (args.state_file.parent / "worker.log" if args.state_file else default_log_file())
+    log_file = args.log_file or (
+        args.state_file.parent / "worker.log" if args.state_file else default_log_file()
+    )
     configure_logging(log_file, verbose=args.verbose)
 
     try:
@@ -463,6 +511,7 @@ def main(argv: list[str] | None = None) -> int:
             state_file=args.state_file,
             models_dir=args.models_dir,
             mutex_name=args.mutex_name,
+            lock_file=args.lock_file,
             idle_timeout_s=args.idle_timeout,
             port=args.port,
             device=args.device,

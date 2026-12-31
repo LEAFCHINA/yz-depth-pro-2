@@ -1,14 +1,20 @@
-# BAE Depth Pro 2 IPC Protocol (v1)
+# BAE Depth Pro 2 IPC Protocol (v1.1)
 
-Shared contract between `DepthPro2.aex` (`plugin/`) and the persistent local GPU daemon (`worker/`).
+Shared contract between `YZ Depth pro2` (`DepthPro2.aex` on Windows / `YZDepthPro2.plugin` on macOS) and the persistent local daemon (`worker/`). Backward-compatible with Windows v1.
 
 ## 1. Discovery & Single-Instance Lifecycle
 
-- **State file**: `%LOCALAPPDATA%\BAE\DepthPro2\daemon.json` (overridable via `--state-file`).
+- **Base directory**:
+  - Windows: `%LOCALAPPDATA%\BAE\DepthPro2\`
+  - macOS: `~/Library/Application Support/BAE/DepthPro2/`
+  - Linux (fallback): `$XDG_DATA_HOME/BAE/DepthPro2/` or `~/.local/share/BAE/DepthPro2/`
+- **State file**: `<base_dir>/daemon.json` (overridable via `--state-file`).
   Written atomically (write temp file in same directory, flush, rename/replace).
-- **Models directory**: `%LOCALAPPDATA%\BAE\DepthPro2\models\` (overridable via `DEPTHPRO2_MODEL_DIR` or `--models-dir`).
-- **Config file (optional, written by installer)**: `%LOCALAPPDATA%\BAE\DepthPro2\config.json` (used by `.aex` to locate `worker/`).
-- **Single-instance guard**: Windows named mutex `Local\BAE_DepthPro2_Daemon_v1` (overridable via `--mutex-name` for isolated tests).
+- **Models directory**: `<base_dir>/models/` (overridable via `DEPTHPRO2_MODEL_DIR` or `--models-dir`).
+- **Config file (optional, written by installer)**: `<base_dir>/config.json` (used by the plug-in to locate `worker/` and optional `models_dir`).
+- **Single-instance guard**:
+  - Windows: named mutex `Local\BAE_DepthPro2_Daemon_v1` (overridable via `--mutex-name` for isolated tests).
+  - macOS / POSIX: `fcntl.flock(LOCK_EX | LOCK_NB)` on `<base_dir>/daemon.lock` (overridable via `--lock-file` for isolated tests). Never unlink the lockfile on exit.
 - **Bind address**: `127.0.0.1:0` (IPv4 loopback only, OS-assigned ephemeral free port).
 - **Auth**: Cryptographic random 32-char lowercase hex `token` generated per daemon launch; validated in constant time on every request.
 
@@ -28,9 +34,10 @@ Shared contract between `DepthPro2.aex` (`plugin/`) and the persistent local GPU
 
 ### Auto-Spawn Entrypoint
 
-- Headless launch (no console flash): `<worker_dir>\.venv\Scripts\pythonw.exe <worker_dir>\start_worker.pyw`
-- Optional CLI args: `--state-file <path>`, `--models-dir <path>`, `--mutex-name <name>`, `--idle-timeout <seconds>` (default `1800`; `0` disables idle exit), `--port <u16>` (default `0`).
-- If the mutex is already held, a second launch exits immediately with code `0` without overwriting `daemon.json`.
+- Windows (no console flash): `<worker_dir>\.venv\Scripts\pythonw.exe <worker_dir>\start_worker.pyw`
+- macOS / POSIX (detached `setsid`, inherited FDs closed): `<worker_dir>/.venv/bin/python3 <worker_dir>/start_worker.py`
+- Optional CLI args: `--state-file <path>`, `--models-dir <path>`, `--mutex-name <name>`, `--lock-file <path>`, `--idle-timeout <seconds>` (default `1800`; `0` disables idle exit), `--port <u16>` (default `0`), `--device auto|cuda|mps|cpu` (default `auto`).
+- If the single-instance lock is already held, a second launch exits immediately with code `0` without overwriting `daemon.json`.
 
 ## 2. Wire Framing
 
@@ -43,8 +50,11 @@ Shared contract between `DepthPro2.aex` (`plugin/`) and the persistent local GPU
 
 ## 3. Shared Memory Pixel Transport (Zero-Copy)
 
-- Windows Named Shared Memory backed by the paging file (`CreateFileMappingW(INVALID_HANDLE_VALUE, ..., PAGE_READWRITE, ..., name)` on client; `OpenFileMappingW` / `mmap.mmap(-1, shm_size, tagname=shm_name, access=mmap.ACCESS_WRITE)` on server).
-- Naming convention: `Local\bae_dp2_<client_pid>_<req_id>` (ASCII, no spaces).
+- **Windows**: Named pagefile-backed mapping (`CreateFileMappingW(INVALID_HANDLE_VALUE, ..., PAGE_READWRITE, ..., name)` on client; `mmap.mmap(-1, shm_size, tagname=shm_name, access=mmap.ACCESS_WRITE)` on server).
+  - Naming convention: `Local\bae_dp2_<client_pid>_<req_id>` (ASCII, no spaces).
+- **macOS / POSIX**: Absolute path to a regular `0o600` temp file owned by the current user (`MAP_SHARED` / `r+b` `mmap`), sized to `shm_size` (e.g., `/tmp/bae_dp2_<client_pid>_<req_id>.shm` or `~/Library/Application Support/BAE/DepthPro2/shm/bae_dp2_<client_pid>_<req_id>.shm`).
+  - Server rejects relative paths, symlinks (`O_NOFOLLOW`), non-regular files, and files not owned by the current UID or smaller than `shm_size`.
+  - Client unlinks the temp file after receiving the final response (on drop).
 - All values are **little-endian IEEE 754 `float32`**, contiguous row-major (no row padding).
 
 | Region | Offset | Size (bytes) | Shape / Range |
@@ -101,6 +111,7 @@ Response:
   "busy": false
 }
 ```
+(`device` is `"cuda"`, `"mps"`, or `"cpu"`. On `"mps"`, `gpu` reports `"Apple Silicon (MPS)"`; `vram_free_mb` / `vram_total_mb` report `0` when unavailable.)
 
 ### 4.2 `infer`
 

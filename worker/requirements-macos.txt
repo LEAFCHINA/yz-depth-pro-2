@@ -1,0 +1,14 @@
+# macOS Apple Silicon (arm64) dependencies for the Depth Pro 2 local daemon.
+# Install with Python 3.12 via uv:
+#   uv venv --python 3.12 .venv
+#   uv pip install --python .venv/bin/python3 -r requirements-macos.txt
+av>=14.1
+huggingface-hub>=1.0
+numpy>=1.26
+pillow>=11.3
+pillow-heif>=0.18
+pytest>=8.0
+safetensors>=0.4
+timm>=1.0.27,<1.1
+torch>=2.7
+torchvision

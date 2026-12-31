@@ -1,8 +1,9 @@
-"""Configuration constants, paths, and model tier registry."""
+"""Configuration constants, platform paths, and model tier registry."""
 
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -69,14 +70,25 @@ FOV_APPROX_BYTES = 94_000_000
 
 
 def default_base_dir() -> Path:
-    local_app_data = os.environ.get("LOCALAPPDATA")
-    if local_app_data:
-        return Path(local_app_data) / "BAE" / "DepthPro2"
-    return Path.home() / "AppData" / "Local" / "BAE" / "DepthPro2"
+    if sys.platform == "win32":
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            return Path(local_app_data) / "BAE" / "DepthPro2"
+        return Path.home() / "AppData" / "Local" / "BAE" / "DepthPro2"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "BAE" / "DepthPro2"
+    xdg_data = os.environ.get("XDG_DATA_HOME")
+    if xdg_data:
+        return Path(xdg_data) / "BAE" / "DepthPro2"
+    return Path.home() / ".local" / "share" / "BAE" / "DepthPro2"
 
 
 def default_state_file() -> Path:
     return default_base_dir() / "daemon.json"
+
+
+def default_lock_file() -> Path:
+    return default_base_dir() / "daemon.lock"
 
 
 def default_log_file() -> Path:

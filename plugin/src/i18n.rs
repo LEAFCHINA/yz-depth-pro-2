@@ -1,10 +1,10 @@
 //! Automatic Chinese / English localization matching BAE's UI language.
 //! Precedence:
 //! 1. `YZ_DEPTHPRO2_LANG` env override (`zh` / `en`)
-//! 2. `%APPDATA%\BAE\preferences.json` -> `appearance.language` (`"zh-CN"` / `"en"` / `"system"`)
+//! 2. BAE preferences (`%APPDATA%\BAE\preferences.json` or `~/Library/Application Support/BAE/preferences.json`) -> `appearance.language`
 //! 3. `BAE_LANG` -> `LC_ALL` -> `LC_MESSAGES` -> `LANG`
 //! 4. Optional host `PFAppSuite::PF_AppGetLanguage` (helps real Adobe hosts; BAE effects return `en_US`)
-//! 5. Win32 `GetUserDefaultLocaleName`
+//! 5. OS locale (`GetUserDefaultLocaleName` on Windows, `defaults read -g AppleLanguages` on macOS)
 
 use std::ffi::CStr;
 use std::fs;
@@ -149,9 +149,30 @@ impl ParamStrings {
     }
 }
 
+fn bae_prefs_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .map(|p| p.join("BAE").join("preferences.json"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(PathBuf::from).map(|home| {
+            home.join("Library")
+                .join("Application Support")
+                .join("BAE")
+                .join("preferences.json")
+        })
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        None
+    }
+}
+
 fn read_bae_pref_language() -> Option<Lang> {
-    let appdata = std::env::var_os("APPDATA")?;
-    let path = PathBuf::from(appdata).join("BAE").join("preferences.json");
+    let path = bae_prefs_path()?;
     let bytes = fs::read(path).ok()?;
     let json: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let lang = json
@@ -200,8 +221,33 @@ fn read_host_app_language(basic: *mut ae::SPBasicSuite) -> Option<Lang> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn read_system_locale() -> Lang {
+    let Ok(out) = std::process::Command::new("defaults")
+        .args(["read", "-g", "AppleLanguages"])
+        .output()
+    else {
+        return Lang::En;
+    };
+    if !out.status.success() {
+        return Lang::En;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let trimmed = line.trim().trim_matches(|c| matches!(c, '(' | ')' | ',' | '"'));
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(lang) = Lang::parse_tag(trimmed) {
+            return lang;
+        }
+        break;
+    }
+    Lang::En
+}
+
 #[cfg(windows)]
-fn read_windows_locale() -> Lang {
+fn read_system_locale() -> Lang {
     use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
 
     let mut buf = [0u16; 85];
@@ -216,8 +262,8 @@ fn read_windows_locale() -> Lang {
     Lang::En
 }
 
-#[cfg(not(windows))]
-fn read_windows_locale() -> Lang {
+#[cfg(not(any(windows, target_os = "macos")))]
+fn read_system_locale() -> Lang {
     Lang::En
 }
 
@@ -240,7 +286,7 @@ pub fn detect_language(pica_basic: *mut ae::SPBasicSuite) -> Lang {
     if let Some(lang) = read_host_app_language(pica_basic) {
         return lang;
     }
-    read_windows_locale()
+    read_system_locale()
 }
 
 pub fn detect_language_no_host() -> Lang {

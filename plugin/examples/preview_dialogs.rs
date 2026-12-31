@@ -1,14 +1,15 @@
 //! Dev-only preview harness for visually inspecting YZ Depth pro2 Win32 dialogs.
-//! Usage:
+//! Usage (Windows):
 //!   cargo run --example preview_dialogs -- --help --lang zh [--auto-close-ms 3000]
 //!   cargo run --example preview_dialogs -- --progress --lang zh [--auto-close-ms 3000]
 
-use std::env;
-
-use depth_pro_2::i18n::Lang;
-use depth_pro_2::ui::{DownloadProgressWindow, ProgressSnapshot, show_help_dialog_with_timeout};
-
+#[cfg(windows)]
 fn main() {
+    use std::env;
+
+    use depth_pro_2::i18n::Lang;
+    use depth_pro_2::ui::{DownloadProgressWindow, ProgressSnapshot, show_help_dialog_with_timeout};
+
     let args: Vec<String> = env::args().skip(1).collect();
     let mut mode = "help";
     let mut lang = Lang::ZhCn;
@@ -61,4 +62,9 @@ fn main() {
             show_help_dialog_with_timeout(lang, auto_close_ms);
         }
     }
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("preview_dialogs is Windows-only");
 }

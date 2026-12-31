@@ -2,15 +2,14 @@
 //! 1. Modeless Download Progress Window (auto-opens on `stage == "downloading"`, Cancel button aborts).
 //! 2. Modal Help / Version / Model Paths Dialog (wired to `PF_Cmd_DO_DIALOG` and Param #16).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(windows, target_os = "macos"))]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Once};
-use std::time::Duration;
 
 use crate::i18n::Lang;
 use crate::ipc;
 
-pub const VERSION_STR: &str = "0.1.0";
+pub const VERSION_STR: &str = "0.1.1";
 pub const PROJECT_URL: &str = "https://apple-aiml-research.github.io/ml-depth-pro-2/";
 pub const GITHUB_URL: &str = "https://github.com/apple-aiml-research/ml-depth-pro-2";
 pub const HF_URL: &str = "https://huggingface.co/apple/DepthPro2";
@@ -175,7 +174,12 @@ fn build_urls_text(models_dir: &Path, lang: Lang) -> String {
             lines.push("【手动放置说明】".to_owned());
             lines.push("1. 从上方链接下载对应 .pt 文件（首次使用自动估计焦距需同时准备 FoV 权重）。".to_owned());
             lines.push("2. 保持原文件名直接放入目标目录即可，无需重启 BAE。".to_owned());
-            lines.push("3. 若切换了 BAE 界面语言，删除 %LOCALAPPDATA%\\BAE\\Cache\\aex-plugins.json 后重启可刷新参数语言缓存。".to_owned());
+            let cache_path = if cfg!(target_os = "macos") {
+                "~/Library/Caches/BAE/aex-plugins.json"
+            } else {
+                "%LOCALAPPDATA%\\BAE\\Cache\\aex-plugins.json"
+            };
+            lines.push(format!("3. 若切换了 BAE 界面语言，删除 {cache_path} 后重启可刷新参数语言缓存。"));
             lines.push(String::new());
             lines.push("【许可提示】".to_owned());
             lines.push("插件代码采用 MIT 许可；Apple Depth Pro 2 模型权重受 Apple Machine Learning Research Model License Agreement 约束，仅限非商业研究与学术用途。".to_owned());
@@ -196,7 +200,12 @@ fn build_urls_text(models_dir: &Path, lang: Lang) -> String {
             lines.push("[Manual Placement]".to_owned());
             lines.push("1. Download the desired .pt file(s) above (auto FoV also uses the FoV file).".to_owned());
             lines.push("2. Place them into the Target Folder with their exact original filenames.".to_owned());
-            lines.push("3. After changing BAE's UI language, delete %LOCALAPPDATA%\\BAE\\Cache\\aex-plugins.json and restart to refresh cached param names.".to_owned());
+            let cache_path = if cfg!(target_os = "macos") {
+                "~/Library/Caches/BAE/aex-plugins.json"
+            } else {
+                "%LOCALAPPDATA%\\BAE\\Cache\\aex-plugins.json"
+            };
+            lines.push(format!("3. After changing BAE's UI language, delete {cache_path} and restart to refresh cached param names."));
             lines.push(String::new());
             lines.push("[License Notice]".to_owned());
             lines.push("Plug-in code: MIT. Apple Depth Pro 2 weights are governed by the Apple Machine Learning Research Model License Agreement (non-commercial research and academic use only).".to_owned());
@@ -209,8 +218,10 @@ fn build_urls_text(models_dir: &Path, lang: Lang) -> String {
 mod win {
     use super::*;
     use std::ffi::c_void;
+    use std::path::PathBuf;
     use std::ptr;
-    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex, Once, mpsc};
+    use std::time::Duration;
 
     use windows_sys::Win32::Foundation::{GlobalFree, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
@@ -1231,9 +1242,204 @@ mod win {
 #[cfg(windows)]
 pub use win::{DownloadProgressWindow, show_help_dialog_with_timeout};
 
+#[cfg(target_os = "macos")]
+mod mac {
+    use super::*;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::AtomicI32;
+
+    fn applescript_quote(input: &str) -> String {
+        let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
+        let mut expr_parts = Vec::new();
+        for seg in normalized.split('\n') {
+            let escaped = seg.replace('\\', "\\\\").replace('"', "\\\"");
+            expr_parts.push(format!("\"{escaped}\""));
+        }
+        expr_parts.join(" & linefeed & ")
+    }
+
+    fn run_osascript(script: &str) -> Option<String> {
+        let mut child = Command::new("osascript")
+            .arg("-")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(script.as_bytes());
+        }
+        let out = child.wait_with_output().ok()?;
+        if out.status.success() {
+            Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        } else {
+            None
+        }
+    }
+
+    fn post_notification(title: &str, body: &str) {
+        let script = format!(
+            "display notification {} with title {}\n",
+            applescript_quote(body),
+            applescript_quote(title)
+        );
+        std::thread::spawn(move || {
+            let _ = run_osascript(&script);
+        });
+    }
+
+    pub struct DownloadProgressWindow {
+        lang: Lang,
+        tier: String,
+        last_bucket: AtomicI32,
+        finished: AtomicBool,
+    }
+
+    impl DownloadProgressWindow {
+        pub fn open(lang: Lang, snap: ProgressSnapshot, _parent: Option<()>) -> Self {
+            let tier = if snap.tier.is_empty() {
+                "B".to_owned()
+            } else {
+                snap.tier.clone()
+            };
+            let title = match lang {
+                Lang::ZhCn => format!("YZ Depth pro2 -- 正在下载 {tier} 模型"),
+                Lang::En => format!("YZ Depth pro2 -- Downloading {tier} Model"),
+            };
+            let body = format_stats_line(&snap, lang);
+            crate::log::log_line(&format!("macOS notify [start]: {title} | {body}"));
+            post_notification(&title, &body);
+            Self {
+                lang,
+                tier,
+                last_bucket: AtomicI32::new(0),
+                finished: AtomicBool::new(false),
+            }
+        }
+
+        pub fn update(&self, snap: ProgressSnapshot) {
+            let pct = snap.pct.clamp(0, 100);
+            let bucket = if pct >= 75 {
+                75
+            } else if pct >= 50 {
+                50
+            } else if pct >= 25 {
+                25
+            } else {
+                0
+            };
+            let prev = self.last_bucket.load(Ordering::Relaxed);
+            if bucket > prev
+                && self
+                    .last_bucket
+                    .compare_exchange(prev, bucket, Ordering::SeqCst, Ordering::Relaxed)
+                    .is_ok()
+            {
+                let title = match self.lang {
+                    Lang::ZhCn => format!("YZ Depth pro2 -- 模型下载 {bucket}%"),
+                    Lang::En => format!("YZ Depth pro2 -- Model Download {bucket}%"),
+                };
+                let body = format_stats_line(&snap, self.lang);
+                crate::log::log_line(&format!("macOS notify [{bucket}%]: {body}"));
+                post_notification(&title, &body);
+            }
+        }
+
+        pub fn finish(&self) {
+            if self.finished.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let title = match self.lang {
+                Lang::ZhCn => format!("YZ Depth pro2 -- {} 模型下载完成", self.tier),
+                Lang::En => format!("YZ Depth pro2 -- {} Model Downloaded", self.tier),
+            };
+            let body = match self.lang {
+                Lang::ZhCn => "正在加载模型并继续渲染...".to_owned(),
+                Lang::En => "Loading model to continue render...".to_owned(),
+            };
+            crate::log::log_line(&format!("macOS notify [done]: {title}"));
+            post_notification(&title, &body);
+        }
+    }
+
+    pub fn show_help_dialog(lang: Lang) {
+        let models_dir = ipc::resolve_models_dir();
+        let daemon_line = match ipc::quick_ping_summary() {
+            Some(s) => {
+                let loaded = if s.loaded_tier.is_empty() {
+                    match lang {
+                        Lang::ZhCn => "空闲（未加载）".to_owned(),
+                        Lang::En => "idle (not loaded)".to_owned(),
+                    }
+                } else {
+                    s.loaded_tier
+                };
+                match lang {
+                    Lang::ZhCn => format!("守护进程: 运行中  |  设备: {}  |  模型: {loaded}", s.gpu),
+                    Lang::En => format!("Daemon: running  |  Device: {}  |  Loaded: {loaded}", s.gpu),
+                }
+            }
+            None => match lang {
+                Lang::ZhCn => "守护进程: 未启动（首次渲染时自动拉起）".to_owned(),
+                Lang::En => "Daemon: not running (auto-starts on first render)".to_owned(),
+            },
+        };
+
+        let models_text = build_models_status_text(&models_dir, lang).replace("\r\n", "\n");
+        let urls_text = build_urls_text(&models_dir, lang).replace("\r\n", "\n");
+        let title = match lang {
+            Lang::ZhCn => format!("YZ Depth pro2 v{VERSION_STR} -- 版本与模型"),
+            Lang::En => format!("YZ Depth pro2 v{VERSION_STR} -- Version & Models"),
+        };
+        let body = format!(
+            "YZ Tools / YZ Depth pro2 v{VERSION_STR}\n{daemon_line}\n\n{}\n{models_text}\n{urls_text}",
+            match lang {
+                Lang::ZhCn => "【本地模型状态】",
+                Lang::En => "[Local Model Status]",
+            }
+        );
+
+        let (btn_open, btn_copy, btn_close) = match lang {
+            Lang::ZhCn => ("打开模型目录", "复制下载链接", "关闭"),
+            Lang::En => ("Open Models Folder", "Copy Download URLs", "Close"),
+        };
+        let script = format!(
+            "display dialog {} with title {} buttons {{{}, {}, {}}} default button {} cancel button {}\n",
+            applescript_quote(&body),
+            applescript_quote(&title),
+            applescript_quote(btn_open),
+            applescript_quote(btn_copy),
+            applescript_quote(btn_close),
+            applescript_quote(btn_close),
+            applescript_quote(btn_close),
+        );
+
+        let Some(reply) = run_osascript(&script) else {
+            return;
+        };
+        if reply.contains(btn_open) {
+            let _ = std::fs::create_dir_all(&models_dir);
+            let _ = Command::new("open").arg(&models_dir).spawn();
+        } else if reply.contains(btn_copy)
+            && let Ok(mut child) = Command::new("pbcopy").stdin(Stdio::piped()).spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(urls_text.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use mac::DownloadProgressWindow;
+
 pub fn show_help_dialog(lang: Lang) {
     #[cfg(windows)]
     win::show_help_dialog_with_timeout(lang, None);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    mac::show_help_dialog(lang);
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = lang;
 }

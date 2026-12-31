@@ -1,13 +1,13 @@
-# YZ Depth pro2 Plug-in for BAE & Compatible Hosts (Windows x64)
+# YZ Depth pro2 Plug-in for BAE & Compatible Hosts (Windows x64 / macOS arm64)
 
-**`YZ Tools` / `YZ Depth pro2`** -- 基于 Apple Depth Pro 2 的单目与视频因果 KV-Cache 深度估计效果插件（`DepthPro2.aex`）。
+**`YZ Tools` / `YZ Depth pro2`** -- 基于 Apple Depth Pro 2 的单目与视频因果 KV-Cache 深度估计效果插件（Windows `DepthPro2.aex` / macOS `YZDepthPro2.plugin`）。
 
 - **仓库 / Repository**：<https://github.com/LEAFCHINA/yz-depth-pro-2>
-- **下载 / Releases**：<https://github.com/LEAFCHINA/yz-depth-pro-2/releases/tag/v0.1.0>
+- **下载 / Releases**：<https://github.com/LEAFCHINA/yz-depth-pro-2/releases>
 
 ![YZ Depth pro2 Preview](docs/images/depth_pro_2_preview.png)
 
-支持 **BAE 0.2.12**、**BAE 0.2.13** 及兼容 `.aex` 的宿主程序。采用 **Rust `.aex` 原生外壳 + 独立本机 GPU 推理守护进程（TCP + Windows 命名共享内存零拷贝）** 架构，自动跟随 BAE 界面中英文语言，切换后期参数时直接命中内存缓存（`< 2 ms`），无需重跑神经网络。
+支持 **BAE 0.2.12**、**BAE 0.2.13** 及兼容 `.aex` / `.plugin` 的宿主程序。采用 **Rust 原生插件外壳 + 独立本机推理守护进程（TCP + 共享内存零拷贝）** 架构（Windows 使用 CUDA + 命名共享内存，macOS Apple Silicon 使用 MPS/CPU + `0o600` 文件映射 `mmap`），自动跟随 BAE 界面中英文语言，切换后期参数时直接命中内存缓存（`< 2 ms`），无需重跑神经网络。
 
 > **重要许可提示 / License Notice**
 >
@@ -103,24 +103,64 @@ Copy-Item plugin\target\release\depth_pro_2.dll plugin\target\release\DepthPro2.
 <path\to\BAE>\bae-aex-runner.exe try --discover plugin\target\release\DepthPro2.aex
 
 # 生成干净的开源发布包（自动剥离调试符号、重映射路径、排除权重与缓存）
-.\scripts\package_release.ps1 -Version "0.1.0"
+.\scripts\package_release.ps1 -Version "0.1.1"
 ```
+
+## macOS Apple Silicon (`arm64`) 安装与说明
+
+> **验证状态说明 / Verification Status**
+>
+> macOS `YZDepthPro2.plugin`（纯 Rust 生成 Classic Carbon `.rsrc` 大端 `PiPL`、`ma64` 入口、ad-hoc 签名）及 POSIX 守护进程传输（`fcntl.flock`、`0o600` 文件 `mmap`、下载进度与取消）已通过 GitHub Actions **`macos-15`** CI 与真实 **BAE 0.2.13 `bae-aex-runner`** 自动化验证。Apple Silicon **真机 MPS 推理性能与 `bfloat16`/`float16` 行为**按 Apple 上游实现适配，目前等待实体 Mac 设备实测反馈。
+
+### 1. 环境要求
+
+- macOS 13+ Apple Silicon（`arm64`）
+- [uv](https://docs.astral.sh/uv/)（用于创建隔离的 Python 3.12 环境）
+
+### 2. 安装插件与依赖
+
+```bash
+chmod +x scripts/install.sh
+./scripts/install.sh --setup-worker
+```
+
+或者手动创建 Python 3.12 环境并安装插件：
+
+```bash
+cd worker
+uv venv --python 3.12
+uv pip install --python ./.venv/bin/python3 -r requirements-macos.txt
+cd ..
+./scripts/install.sh
+```
+
+> **Gatekeeper 提示**：发布包采用 ad-hoc 签名（不启用 hardened runtime，与 BAE 自身一致），首次从浏览器下载解压后如提示“无法验证开发者”，可执行：
+> `xattr -cr ~/Library/Application\ Support/BAE/Plug-ins/YZDepthPro2/YZDepthPro2.plugin`
+> （`scripts/install.sh` 已自动执行该命令。）
+
+### 3. macOS 路径与语言缓存
+
+- 插件目录：`~/Library/Application Support/BAE/Plug-ins/YZDepthPro2/YZDepthPro2.plugin`
+- 日志/配置/状态：`~/Library/Application Support/BAE/DepthPro2/`（`plugin.log`、`config.json`、`daemon.json`、`daemon.lock`、`models/`）
+- 语言缓存刷新：切换 BAE 界面语言后，删除 `~/Library/Caches/BAE/aex-plugins.json` 并重启 BAE。
+- 从源码打包：`bash scripts/package_macos.sh 0.1.1`（输出 `dist/YZ-Depth-Pro2-v0.1.1-macos-arm64.zip` 与 `.sha256`）。
 
 ## 插件市场说明 / Marketplace Notes
 
 BAE 插件市场的 `.baeplugin` 格式仅接收声明式 WGSL 效果、预设、模板与可读 JS 命令，禁止包含 `.aex` / `.dll` / `.exe`。因此本插件以登记类 `ae-plugin` 形式通过 GitHub Release 分发，并通过 BAE 文档 `docs/plugins/market.md` Step 3.4 Issue 表单提交：
 
 - **提交地址 / Submission URL**：<https://github.com/FELIXDAD/BetterEffects/issues/new?template=submit-plugin.yml>
-- **本插件发布地址 / Release**：<https://github.com/LEAFCHINA/yz-depth-pro-2/releases/tag/v0.1.0>
-- **推荐字段 / Fields**：`Kind: ae-plugin`、`Category: 3d-channel`（或 `utility`）、`Platform: Windows`、`License: MIT`（须同时注明 BYO 权重受 Apple `LICENSE_MODEL` 非商业研究许可约束）
+- **本插件发布地址 / Release**：<https://github.com/LEAFCHINA/yz-depth-pro-2/releases>
+- **推荐字段 / Fields**：`Kind: ae-plugin`、`Category: 3d-channel`（或 `utility`）、`Platform: Windows / macOS (arm64)`、`License: MIT`（须同时注明 BYO 权重受 Apple `LICENSE_MODEL` 非商业研究许可约束）
 
 ## 目录结构 / Layout
 
-- `plugin/`：Rust `.aex` 源码、`build.rs`（嵌入 Windows PE `PiPL` 与版本信息）
-- `worker/`：独立 `uv` Python 3.12 CUDA 守护进程
-- `protocol.md`：TCP + Named Shared Memory v1 协议规范
-- `scripts/install.ps1`：安装至 `%LOCALAPPDATA%\BAE\Plug-ins\DepthPro2\` 并写配置
-- `scripts/package_release.ps1`：生成发布 zip 包（自动排除权重与缓存）
+- `plugin/`：Rust 插件源码（Windows `build.rs` PE `PiPL` + macOS `macos_pipl.rs` / `gen_macos_rsrc` Carbon `.rsrc`）
+- `worker/`：独立 `uv` Python 3.12 推理守护进程（Windows CUDA / macOS MPS & CPU）
+- `protocol.md`：TCP + Shared Memory（v1 / v1.1）协议规范
+- `scripts/install.ps1` / `scripts/install.sh`：Windows / macOS 安装脚本
+- `scripts/package_release.ps1` / `scripts/package_macos.sh`：发布 zip 打包脚本（自动排除权重与缓存）
+- `.github/workflows/build-macos.yml`：macOS `macos-15` 构建、签名、`bae-aex-runner` 冒烟与 `pytest` 工作流
 
 ## 日志与排查 / Troubleshooting
 

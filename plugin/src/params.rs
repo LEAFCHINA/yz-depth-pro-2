@@ -306,7 +306,7 @@ unsafe fn add_checkbox(
         def.param_type = ae::PF_Param_CHECKBOX as _;
         set_name(&mut def.name_do_not_use_directly, name);
         def.flags = flags;
-        def.u.bd.dephault = i8::from(default);
+        def.u.bd.dephault = default as ae::PF_Boolean;
         def.u.bd.value = i32::from(default);
         def.u.bd.u.nameptr = label.as_ptr();
         in_data.inter.add_param.expect("add_param")(in_data.effect_ref, -1, &mut def)

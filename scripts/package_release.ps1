@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$Version = "0.1.0",
+    [string]$Version = "0.1.1",
     [string]$OutputDir = ""
 )
 
@@ -44,9 +44,12 @@ try {
 }
 Copy-Item -Path $DllPath -Destination $AexPath -Force
 
-# Sanity scan: ensure the packaged .aex does not contain the local username or .pdb path.
+# Sanity scan: ensure PiPL is embedded and no local username or .pdb path leaked.
 $Bytes = [System.IO.File]::ReadAllBytes($AexPath)
 $Ascii = [System.Text.Encoding]::ASCII.GetString($Bytes)
+if (-not $Ascii.Contains("YZ_DepthPro2") -or -not $Ascii.Contains("MIB8") -or -not $Ascii.Contains("EffectMain")) {
+    throw "Refusing to package: Windows PiPL resource or EffectMain export missing inside $AexPath"
+}
 if ($env:USERNAME -and $Ascii.IndexOf($env:USERNAME, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
     throw "Refusing to package: local username leaked inside $AexPath"
 }
