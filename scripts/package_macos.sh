@@ -11,19 +11,23 @@ TARGET="aarch64-apple-darwin"
 CARGO_HOME_EFF="${CARGO_HOME:-$HOME/.cargo}"
 RUSTUP_HOME_EFF="${RUSTUP_HOME:-$HOME/.rustup}"
 
+# Put $HOME first so more specific prefixes ($CARGO_HOME, $RUSTUP_HOME, $REPO_ROOT) win.
 # Use 0x1f separator in CARGO_ENCODED_RUSTFLAGS so paths containing spaces remap cleanly.
 REMAP_FLAGS=(
+    "--remap-path-prefix=$HOME=/user"
     "--remap-path-prefix=$CARGO_HOME_EFF=/cargo"
     "--remap-path-prefix=$RUSTUP_HOME_EFF=/rustup"
-    "--remap-path-prefix=$HOME=/user"
     "--remap-path-prefix=$REPO_ROOT=/src"
 )
 IFS=$'\x1f'
 ENCODED_FLAGS="${REMAP_FLAGS[*]}"
 unset IFS
+C_PREFIX_FLAGS="-ffile-prefix-map=$HOME=/user -ffile-prefix-map=$CARGO_HOME_EFF=/cargo -ffile-prefix-map=$RUSTUP_HOME_EFF=/rustup -ffile-prefix-map=$REPO_ROOT=/src"
 
 echo "=== Building libdepth_pro_2.dylib ($TARGET, v$VERSION) ==="
-RUSTFLAGS="" CARGO_ENCODED_RUSTFLAGS="$ENCODED_FLAGS" \
+env -u RUSTFLAGS \
+    CARGO_ENCODED_RUSTFLAGS="$ENCODED_FLAGS" \
+    CFLAGS="${CFLAGS:-} $C_PREFIX_FLAGS" \
     cargo build --manifest-path "$REPO_ROOT/plugin/Cargo.toml" --release --target "$TARGET" --lib
 
 echo "=== Generating Classic Carbon .rsrc PiPL ==="
@@ -151,8 +155,12 @@ for p in stage.rglob("*"):
     data = p.read_bytes()
     low = data.lower()
     for pat in forbidden_bytes:
-        if pat.lower() in low:
-            errors.append(f"forbidden pattern {pat!r} in {p.relative_to(stage)}")
+        pos = low.find(pat.lower())
+        if pos != -1:
+            start = max(0, pos - 24)
+            end = min(len(data), pos + len(pat) + 64)
+            snippet = data[start:end].decode("ascii", errors="replace")
+            errors.append(f"forbidden pattern {pat!r} in {p.relative_to(stage)} (e.g. {snippet!r})")
 
 if errors:
     for e in errors:
