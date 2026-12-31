@@ -1346,6 +1346,10 @@ mod mac {
             }
         }
 
+        pub fn is_cancelled(&self) -> bool {
+            false
+        }
+
         pub fn finish(&self) {
             if self.finished.swap(true, Ordering::SeqCst) {
                 return;
@@ -1375,9 +1379,21 @@ mod mac {
                 } else {
                     s.loaded_tier
                 };
+                let mem_suffix = if s.vram_free_mb > 0 {
+                    match lang {
+                        Lang::ZhCn => format!("  |  可用显存: {} MB", s.vram_free_mb),
+                        Lang::En => format!("  |  Free VRAM: {} MB", s.vram_free_mb),
+                    }
+                } else {
+                    String::new()
+                };
                 match lang {
-                    Lang::ZhCn => format!("守护进程: 运行中  |  设备: {}  |  模型: {loaded}", s.gpu),
-                    Lang::En => format!("Daemon: running  |  Device: {}  |  Loaded: {loaded}", s.gpu),
+                    Lang::ZhCn => {
+                        format!("守护进程: 运行中  |  设备: {}{mem_suffix}  |  模型: {loaded}", s.gpu)
+                    }
+                    Lang::En => {
+                        format!("Daemon: running  |  Device: {}{mem_suffix}  |  Loaded: {loaded}", s.gpu)
+                    }
                 }
             }
             None => match lang {

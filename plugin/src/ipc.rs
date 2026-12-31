@@ -796,14 +796,10 @@ pub fn infer(
 
     loop {
         let mut cancelled = || {
-            if abort_check() {
-                return true;
-            }
-            #[cfg(windows)]
-            if progress_win.as_ref().is_some_and(|w| w.is_cancelled()) {
-                return true;
-            }
-            false
+            abort_check()
+                || progress_win
+                    .as_ref()
+                    .is_some_and(DownloadProgressWindow::is_cancelled)
         };
         if cancelled() {
             // Closing `stream` triggers daemon-side download abort + `.part` cleanup.
