@@ -1001,3 +1001,42 @@ def test_download_gate_and_sha256_verification(tmp_path: Path) -> None:
             if proc.poll() is None:
                 proc.terminate()
                 proc.wait(timeout=10)
+
+
+def test_default_base_dir_migration_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify v0.1.3 YZDepthPro2 vs legacy DepthPro2 resolution across all 4 branches."""
+    from dp2_worker import config
+
+    monkeypatch.delenv("YZ_DP2_DATA_DIR", raising=False)
+    monkeypatch.delenv("DEPTHPRO2_DATA_DIR", raising=False)
+    monkeypatch.setattr(config, "_bae_root_dir", lambda: tmp_path / "BAE")
+
+    new_dir = tmp_path / "BAE" / "YZDepthPro2"
+    legacy_dir = tmp_path / "BAE" / "DepthPro2"
+
+    # 1) Fresh install (neither exists) -> YZDepthPro2.
+    assert config.default_base_dir() == new_dir
+
+    # Empty legacy dir without marker files still selects YZDepthPro2.
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    assert config.default_base_dir() == new_dir
+
+    # 2) Populated legacy DepthPro2 (any of config.json / models / daemon.json) -> reuses legacy.
+    (legacy_dir / "models").mkdir()
+    assert config.default_base_dir() == legacy_dir
+
+    # 3) Both populated -> prefers YZDepthPro2.
+    new_dir.mkdir(parents=True, exist_ok=True)
+    (new_dir / "config.json").write_text("{}", encoding="utf-8")
+    assert config.default_base_dir() == new_dir
+
+    # 4) Explicit env overrides win (YZ_DP2_DATA_DIR takes precedence over DEPTHPRO2_DATA_DIR).
+    override_legacy = tmp_path / "custom_legacy"
+    monkeypatch.setenv("DEPTHPRO2_DATA_DIR", str(override_legacy))
+    assert config.default_base_dir() == override_legacy
+
+    override_new = tmp_path / "custom_new"
+    monkeypatch.setenv("YZ_DP2_DATA_DIR", str(override_new))
+    assert config.default_base_dir() == override_new

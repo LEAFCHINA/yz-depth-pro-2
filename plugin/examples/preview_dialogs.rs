@@ -59,7 +59,7 @@ fn main() {
                 speed_bps: 18.6 * 1024.0 * 1024.0,
                 tier: "L".to_owned(),
                 filename: "depthpro2-l-tegstu7fim.pt".to_owned(),
-                models_dir: r"%LOCALAPPDATA%\BAE\DepthPro2\models".to_owned(),
+                models_dir: r"%LOCALAPPDATA%\BAE\YZDepthPro2\models".to_owned(),
                 message: String::new(),
             };
             let w = DownloadProgressWindow::open(lang, snap, auto_close_ms);
@@ -87,7 +87,7 @@ fn main() {
             let res = confirm_model_download_with_timeout(
                 lang,
                 &missing,
-                Path::new(r"%LOCALAPPDATA%\BAE\DepthPro2\models"),
+                Path::new(r"%LOCALAPPDATA%\BAE\YZDepthPro2\models"),
                 auto_close_ms,
                 &mut no_abort,
                 &mut noop,

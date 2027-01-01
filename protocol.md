@@ -1,13 +1,13 @@
 # BAE Depth Pro 2 IPC Protocol (v1.2)
 
-Shared contract between `YZ Depth pro2` (`DepthPro2.aex` on Windows / `YZDepthPro2.plugin` on macOS) and the persistent local daemon (`worker/`). Adds mandatory `allow_download` confirmation gate and SHA-256 checksum verification (v1.2).
+Shared contract between `YZ Depth pro2` (`YZDepthPro2.aex` on Windows / `YZDepthPro2.plugin` on macOS, `v0.1.3+`) and the persistent local daemon (`worker/`). Adds mandatory `allow_download` confirmation gate and SHA-256 checksum verification (v1.2).
 
 ## 1. Discovery & Single-Instance Lifecycle
 
-- **Base directory**:
-  - Windows: `%LOCALAPPDATA%\BAE\DepthPro2\`
-  - macOS: `~/Library/Application Support/BAE/DepthPro2/`
-  - Linux (fallback): `$XDG_DATA_HOME/BAE/DepthPro2/` or `~/.local/share/BAE/DepthPro2/`
+- **Base directory** (overridable via `YZ_DP2_DATA_DIR` or `DEPTHPRO2_DATA_DIR`):
+  - Windows: `%LOCALAPPDATA%\BAE\YZDepthPro2\` (reuses legacy `%LOCALAPPDATA%\BAE\DepthPro2\` automatically if populated with `config.json`, `models`, or `daemon.json` and `YZDepthPro2\` is not yet populated)
+  - macOS: `~/Library/Application Support/BAE/YZDepthPro2/` (same legacy `DepthPro2/` fallback)
+  - Linux (fallback): `$XDG_DATA_HOME/BAE/YZDepthPro2/` or `~/.local/share/BAE/YZDepthPro2/` (same legacy `DepthPro2/` fallback)
 - **State file**: `<base_dir>/daemon.json` (overridable via `--state-file`).
   Written atomically (write temp file in same directory, flush, rename/replace).
 - **Models directory**: `<base_dir>/models/` (overridable via `DEPTHPRO2_MODEL_DIR` or `--models-dir`).
@@ -28,7 +28,7 @@ Shared contract between `YZ Depth pro2` (`DepthPro2.aex` on Windows / `YZDepthPr
   "port": 54321,
   "token": "0123456789abcdef0123456789abcdef",
   "worker_dir": "C:\\Users\\...\\bae-depth-pro-2\\worker",
-  "models_dir": "C:\\Users\\...\\AppData\\Local\\BAE\\DepthPro2\\models"
+  "models_dir": "C:\\Users\\...\\AppData\\Local\\BAE\\YZDepthPro2\\models"
 }
 ```
 
@@ -52,7 +52,7 @@ Shared contract between `YZ Depth pro2` (`DepthPro2.aex` on Windows / `YZDepthPr
 
 - **Windows**: Named pagefile-backed mapping (`CreateFileMappingW(INVALID_HANDLE_VALUE, ..., PAGE_READWRITE, ..., name)` on client; `mmap.mmap(-1, shm_size, tagname=shm_name, access=mmap.ACCESS_WRITE)` on server).
   - Naming convention: `Local\bae_dp2_<client_pid>_<req_id>` (ASCII, no spaces).
-- **macOS / POSIX**: Absolute path to a regular `0o600` temp file owned by the current user (`MAP_SHARED` / `r+b` `mmap`), sized to `shm_size` (e.g., `/tmp/bae_dp2_<client_pid>_<req_id>.shm` or `~/Library/Application Support/BAE/DepthPro2/shm/bae_dp2_<client_pid>_<req_id>.shm`).
+- **macOS / POSIX**: Absolute path to a regular `0o600` temp file owned by the current user (`MAP_SHARED` / `r+b` `mmap`), sized to `shm_size` (e.g., `/tmp/bae_dp2_<client_pid>_<req_id>.shm` or `~/Library/Application Support/BAE/YZDepthPro2/shm/bae_dp2_<client_pid>_<req_id>.shm`).
   - Server rejects relative paths, symlinks (`O_NOFOLLOW`), non-regular files, and files not owned by the current UID or smaller than `shm_size`.
   - Client unlinks the temp file after receiving the final response (on drop).
 - All values are **little-endian IEEE 754 `float32`**, contiguous row-major (no row padding).
@@ -163,7 +163,7 @@ Field notes:
           "sha256": "172a7bf6c3e2078a31b56f47148f861e25961f5bb0247b999fd7bad9f1036aae"
         }
       ],
-      "models_dir": "C:\\Users\\...\\AppData\\Local\\BAE\\DepthPro2\\models",
+      "models_dir": "C:\\Users\\...\\AppData\\Local\\BAE\\YZDepthPro2\\models",
       "error": "Model weights are not downloaded yet; user confirmation is required before downloading (Apple LICENSE_MODEL: non-commercial research only)."
     }
     ```
@@ -184,7 +184,7 @@ Intermediate progress frames (zero or more, emitted every `~0.25 s` during model
   "tier": "L",
   "filename": "depthpro2-l-tegstu7fim.pt",
   "url": "https://ml-site.cdn-apple.com/models/depth-pro-2/depthpro2-l-tegstu7fim.pt",
-  "models_dir": "C:\\Users\\...\\AppData\\Local\\BAE\\DepthPro2\\models"
+  "models_dir": "C:\\Users\\...\\AppData\\Local\\BAE\\YZDepthPro2\\models"
 }
 ```
 - `stage`: `"downloading"` | `"loading"`.
@@ -267,7 +267,7 @@ After replying, the daemon stops accepting connections, releases the mutex, remo
 
 ## 5. Model Checkpoints & Licensing
 
-Weights are stored externally under `%LOCALAPPDATA%\BAE\DepthPro2\models\` (never committed to git or bundled in releases):
+Weights are stored externally under `<base_dir>/models/` (default `%LOCALAPPDATA%\BAE\YZDepthPro2\models\`, or legacy `DepthPro2\models\` if populated; never committed to git or bundled in releases):
 
 | Tier | Checkpoint File | Exact Bytes | SHA-256 |
 | --- | --- | ---: | --- |

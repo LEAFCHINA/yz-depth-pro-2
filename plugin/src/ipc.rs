@@ -1,5 +1,5 @@
 //! Framed TCP IPC client for the persistent local Depth Pro 2 daemon.
-//! Matches `protocol.md` v1 / v1.1 / v1.2 byte-for-byte.
+//! Matches `protocol.md` v1 / v1.1 / v1.2 (v0.1.3 data-dir alignment) byte-for-byte.
 
 use std::collections::HashSet;
 use std::fs;
@@ -269,6 +269,7 @@ pub struct InferResult {
 pub enum InferOutcome {
     Ready(InferResult),
     Declined,
+    HostAborted,
 }
 
 enum AttemptOutcome {
@@ -278,6 +279,7 @@ enum AttemptOutcome {
         models_dir: PathBuf,
     },
     Declined,
+    HostAborted,
 }
 
 fn daemon_json_path() -> Result<PathBuf, String> {
@@ -932,7 +934,7 @@ fn infer_attempt(
         }
         if abort_check() {
             drop(stream);
-            return Err("cancelled by user".into());
+            return Ok(AttemptOutcome::HostAborted);
         }
         let mut cancelled = || abort_check() || user_cancelled_win();
         let max_wait = if saw_progress {
@@ -956,6 +958,10 @@ fn infer_attempt(
                         active_download_tiers
                     ));
                     return Ok(AttemptOutcome::Declined);
+                }
+                if e == "cancelled" || abort_check() {
+                    drop(stream);
+                    return Ok(AttemptOutcome::HostAborted);
                 }
                 return Err(e);
             }
@@ -1110,7 +1116,11 @@ pub fn infer(
         PrecheckDecision::Proceed { allow_download } => allow_download,
     };
 
-    let state = ensure_daemon(abort_check)?;
+    let state = match ensure_daemon(abort_check) {
+        Ok(s) => s,
+        Err(e) if e == "aborted" => return Ok(InferOutcome::HostAborted),
+        Err(e) => return Err(e),
+    };
     let req_id = REQ_COUNTER.fetch_add(1, Ordering::Relaxed);
     let shm_name = crate::shm::alloc_shm_name(req_id);
     let in_bytes = pixels
@@ -1142,6 +1152,7 @@ pub fn infer(
     )? {
         AttemptOutcome::Ready(r) => Ok(InferOutcome::Ready(r)),
         AttemptOutcome::Declined => Ok(InferOutcome::Declined),
+        AttemptOutcome::HostAborted => Ok(InferOutcome::HostAborted),
         AttemptOutcome::DownloadRequired {
             missing,
             models_dir,
@@ -1208,7 +1219,7 @@ pub fn infer(
                         return Ok(InferOutcome::Declined);
                     }
                     ConfirmResult::Aborted => {
-                        return Err("cancelled by host during download confirmation".into());
+                        return Ok(InferOutcome::HostAborted);
                     }
                 }
             }
@@ -1228,6 +1239,7 @@ pub fn infer(
             ) {
                 Ok(AttemptOutcome::Ready(r)) => Ok(InferOutcome::Ready(r)),
                 Ok(AttemptOutcome::Declined) => Ok(InferOutcome::Declined),
+                Ok(AttemptOutcome::HostAborted) => Ok(InferOutcome::HostAborted),
                 Ok(AttemptOutcome::DownloadRequired { .. }) => {
                     consent_state()
                         .lock()

@@ -1,18 +1,18 @@
 # YZ Depth pro2 Plug-in for BAE & Compatible Hosts (Windows x64 / macOS arm64)
 
-**`YZ Tools` / `YZ Depth pro2`** -- 基于 Apple Depth Pro 2 的单目与视频因果 KV-Cache 深度估计效果插件（Windows `DepthPro2.aex` / macOS `YZDepthPro2.plugin`）。
+**`YZ Tools` / `YZ Depth pro2`** -- 基于 Apple Depth Pro 2 的单目与视频因果 KV-Cache 深度估计效果插件（Windows `YZDepthPro2.aex` / macOS `YZDepthPro2.plugin`）。
 
 - **仓库 / Repository**：<https://github.com/LEAFCHINA/yz-depth-pro-2>
 - **下载 / Releases**：<https://github.com/LEAFCHINA/yz-depth-pro-2/releases>
 
 ![YZ Depth pro2 Preview](docs/images/depth_pro_2_preview.png)
 
-支持 **BAE 0.2.12**、**BAE 0.2.13**、**BAE 0.2.15** 及兼容 `.aex` / `.plugin` 的宿主程序。采用 **Rust 原生插件外壳 + 独立本机推理守护进程（TCP + 共享内存零拷贝）** 架构（Windows 使用 CUDA + 命名共享内存，macOS Apple Silicon 使用 MPS/CPU + `0o600` 文件映射 `mmap`），自动跟随 BAE 界面中英文语言，切换后期参数时直接命中内存缓存（`< 2 ms`），无需重跑神经网络。
+支持 **BAE 0.2.12**、**BAE 0.2.13**、**BAE 0.2.15**、**BAE 0.2.16**、**BAE 0.2.17** 及兼容 `.aex` / `.plugin` 的宿主程序。采用 **Rust 原生插件外壳 + 独立本机推理守护进程（TCP + 共享内存零拷贝）** 架构（Windows 使用 CUDA + 命名共享内存，macOS Apple Silicon 使用 MPS/CPU + `0o600` 文件映射 `mmap`），自动跟随 BAE 界面中英文语言，切换后期参数时直接命中内存缓存（`< 2 ms`），无需重跑神经网络。
 
 > **重要许可提示 / License Notice**
 >
 > - 本仓库插件与守护进程代码采用 **MIT** 许可，**不包含任何模型权重**，也不包含任何 Adobe SDK 头文件。
-> - Apple Depth Pro 2 模型权重由用户在首次使用时按需下载至 `%LOCALAPPDATA%\BAE\DepthPro2\models\`，受 **Apple Machine Learning Research Model License Agreement** 约束，**仅限非商业研究与学术用途**。详情见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+> - Apple Depth Pro 2 模型权重由用户在首次使用时经确认后按需下载至 `%LOCALAPPDATA%\BAE\YZDepthPro2\models\`（若检测到旧版 `DepthPro2\` 目录已有数据则自动沿用以保留已下载权重），受 **Apple Machine Learning Research Model License Agreement** 约束，**仅限非商业研究与学术用途**。详情见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ---
 
@@ -26,7 +26,8 @@
 - **自动中英文界面**：优先读取 `%APPDATA%\BAE\preferences.json` 的 `appearance.language`，再回退环境变量（`YZ_DEPTHPRO2_LANG` / `BAE_LANG` / `LC_ALL` / `LC_MESSAGES` / `LANG`）与系统语言，16 个参数与原生窗口全部自动切换中英文。
 - **首次下载确认与非商业许可提示（v0.1.2）**：缺失模型权重时不再静默自动下载，而是先弹出原生中英文确认框，列出待下载文件、总大小、Apple CDN 来源、SHA-256 校验说明及 Apple `LICENSE_MODEL` 仅限非商业研究声明。点击 **取消 / Cancel** 或在下载中途取消后，不会在后续帧刷新时自动重试；如需重新启用，点击参数 `#15` **清理缓存 / Clear Cache** 或手动放入模型文件即可。
 - **强制 SHA-256 完整性校验（v0.1.2）**：所有 5 个官方 Apple CDN `.pt` 权重均内置真实 SHA-256；下载流写入 `.part` 临时文件并在替换前强校验（失败即删 `.part`），加载既有本地权重前同样校验一次（缓存 `(路径, 大小, mtime)`，无逐帧开销）。
-- **原生下载进度窗与取消按钮**：确认下载后自动弹出原生 Win32 进度条（macOS 发送分段通知），实时显示已下载大小、总大小、下载速度、剩余时间、文件名与保存目录，点击 **取消 / Cancel** 可立即中止并清理 `.part` 临时文件，且不再自动重试。
+- **原生下载进度窗与取消按钮**：确认下载后自动弹出原生 Win32 进度条（macOS 同时显示带 **取消下载 / Cancel Download** 按钮的可中止对话框与分段通知），实时显示已下载大小、总大小、下载速度、剩余时间、文件名与保存目录，点击 **取消 / Cancel** 可立即中止并清理 `.part` 临时文件，且不再自动重试。
+- **实时中断响应（BAE 0.2.16+）**：宿主触发 `PF_ABORT` 时直接返回 `PF_Interrupt_CANCEL`，拖动时间轴预览时干净丢弃过期帧，不闪烁未处理的原画面。
 - **版本与模型帮助弹窗**：点击效果控件标题栏的 **选项... / Options...** 或参数 `#16` **版本与模型下载... / Version & Downloads...**，查看当前版本、守护进程/GPU 状态、本地 5 个模型权重下载状态、精确存放目录与官方直链，一键打开文件夹、打开下载页或复制全部链接（不会在添加效果时自动弹出）。
 - **单进程保护与看门狗兼容**：不启用 `PF_OutFlag2_SUPPORTS_THREADED_RENDERING`，保证单一 runner 避免显存与 KV-Cache 竞争；首次下载/加载通过实时进度帧与轻量保活脉冲配合 `PF_ABORT` 检查，防止触发宿主 30 秒空闲 CPU 看门狗。
 - **无控制台自动拉起**：通过 `CreateProcessW`（`bInheritHandles = 0` + `CREATE_NO_WINDOW`）后台启动守护进程（不继承宿主管道、不卡死退出），空闲默认 30 分钟自动退出。
@@ -55,10 +56,10 @@ cd ..
 ### 2. 安装插件
 
 ```powershell
-# 安装插件到 %LOCALAPPDATA%\BAE\Plug-ins\DepthPro2\ 并写入守护进程配置
+# 安装插件到 %LOCALAPPDATA%\BAE\Plug-ins\YZDepthPro2\ 并写入守护进程配置（自动移除旧版 DepthPro2.aex 防重复）
 .\scripts\install.ps1
 
-# 如需指定已构建好的 DepthPro2.aex、worker 目录或模型目录：
+# 如需指定已构建好的 YZDepthPro2.aex、worker 目录或模型目录：
 .\scripts\install.ps1 -WorkerDir "C:\path\to\worker" -ModelsDir "D:\models\depthpro2"
 ```
 
@@ -66,7 +67,7 @@ cd ..
 
 1. 重启 BAE，或在 **首选项 ▸ 插件和脚本文件夹** 点击 **重新查找**。
 2. 在 **效果 ▸ YZ Tools ▸ YZ Depth pro2** 中添加效果。
-3. 插件在升级 BAE 时不会丢失（安装在 `%LOCALAPPDATA%\BAE\Plug-ins\DepthPro2\DepthPro2.aex`）。
+3. 插件在升级 BAE 时不会丢失（安装在 `%LOCALAPPDATA%\BAE\Plug-ins\YZDepthPro2\YZDepthPro2.aex`）。
 4. 若之后切换了 BAE 的界面语言，BAE 会缓存参数名：删除 `%LOCALAPPDATA%\BAE\Cache\aex-plugins.json` 后重启 BAE 即可刷新为新语言。
 
 ## 参数说明 / Parameters
@@ -96,23 +97,23 @@ cd ..
 # 运行纯 Rust 单元测试（像素转换、位深、映射、Turbo、LRU 缓存）
 cargo test --manifest-path plugin\Cargo.toml --lib
 
-# 构建发布版 DepthPro2.aex
-cargo build --manifest-path plugin\Cargo.toml --release
-Copy-Item plugin\target\release\depth_pro_2.dll plugin\target\release\DepthPro2.aex -Force
+# 构建发布版 YZDepthPro2.aex
+cargo build --manifest-path plugin\Cargo.toml --release --lib
+Copy-Item plugin\target\release\depth_pro_2.dll plugin\target\release\YZDepthPro2.aex -Force
 
 # 独立验证（不启动 GUI、不影响运行中的 BAE）
-<path\to\BAE>\bae-aex-runner.exe describe plugin\target\release\DepthPro2.aex
-<path\to\BAE>\bae-aex-runner.exe try --discover plugin\target\release\DepthPro2.aex
+<path\to\BAE>\bae-aex-runner.exe describe plugin\target\release\YZDepthPro2.aex
+<path\to\BAE>\bae-aex-runner.exe try --discover plugin\target\release\YZDepthPro2.aex
 
-# 生成干净的开源发布包（自动剥离调试符号、重映射路径、排除权重与缓存）
-.\scripts\package_release.ps1 -Version "0.1.2"
+# 生成干净的开源发布包（自动剥离调试符号、重映射路径、排除权重与缓存，并输出 .sha256）
+.\scripts\package_release.ps1 -Version "0.1.3"
 ```
 
 ## macOS Apple Silicon (`arm64`) 安装与说明
 
 > **验证状态说明 / Verification Status**
 >
-> macOS `YZDepthPro2.plugin`（纯 Rust 生成 Classic Carbon `.rsrc` 大端 `PiPL`、`ma64` 入口、ad-hoc 签名）及 POSIX 守护进程传输（`fcntl.flock`、`0o600` 文件 `mmap`、`allow_download` 确认门禁、SHA-256 校验、下载进度与取消）由 GitHub Actions **`macos-15`** CI 与真实 **BAE 0.2.15 `bae-aex-runner`** 自动化验证。Apple Silicon **真机 MPS 推理性能与 `bfloat16`/`float16` 行为**按 Apple 上游实现适配，目前等待实体 Mac 设备实测反馈。
+> macOS `YZDepthPro2.plugin`（纯 Rust 生成 Classic Carbon `.rsrc` 大端 `PiPL`、`ma64` 入口、ad-hoc 签名）及 POSIX 守护进程传输（`fcntl.flock`、`0o600` 文件 `mmap`、`allow_download` 确认门禁、SHA-256 校验、可取消下载对话框与通知）由 GitHub Actions **`macos-15`** CI 与真实 **BAE 0.2.17 `bae-aex-runner`** 自动化验证。Apple Silicon **真机 MPS 推理性能与 `bfloat16`/`float16` 行为**按 Apple 上游实现适配，目前等待实体 Mac 设备实测反馈。
 
 ### 1. 环境要求
 
@@ -143,9 +144,9 @@ cd ..
 ### 3. macOS 路径与语言缓存
 
 - 插件目录：`~/Library/Application Support/BAE/Plug-ins/YZDepthPro2/YZDepthPro2.plugin`
-- 日志/配置/状态：`~/Library/Application Support/BAE/DepthPro2/`（`plugin.log`、`config.json`、`daemon.json`、`daemon.lock`、`models/`）
+- 日志/配置/状态：`~/Library/Application Support/BAE/YZDepthPro2/`（`plugin.log`、`config.json`、`daemon.json`、`daemon.lock`、`models/`；若旧版 `DepthPro2/` 已存在数据则自动沿用，可通过 `YZ_DP2_DATA_DIR` / `DEPTHPRO2_DATA_DIR` 覆盖）
 - 语言缓存刷新：切换 BAE 界面语言后，删除 `~/Library/Caches/BAE/aex-plugins.json` 并重启 BAE。
-- 从源码打包：`bash scripts/package_macos.sh 0.1.2`（输出 `dist/YZ-Depth-Pro2-v0.1.2-macos-arm64.zip` 与 `.sha256`）。
+- 从源码打包：`bash scripts/package_macos.sh 0.1.3`（输出 `dist/YZ-Depth-Pro2-v0.1.3-macos-arm64.zip` 与 `.sha256`）。
 
 ## 插件市场说明 / Marketplace Notes
 
@@ -166,9 +167,9 @@ BAE 插件市场的 `.baeplugin` 格式仅接收声明式 WGSL 效果、预设�
 
 ## 日志与排查 / Troubleshooting
 
-- 插件日志：`%LOCALAPPDATA%\BAE\DepthPro2\plugin.log`
-- 守护进程状态：`%LOCALAPPDATA%\BAE\DepthPro2\daemon.json`
-- 配置文件：`%LOCALAPPDATA%\BAE\DepthPro2\config.json`（可通过环境变量 `DEPTHPRO2_WORKER_DIR` 覆盖）
-- 模型目录：`%LOCALAPPDATA%\BAE\DepthPro2\models\`（可通过环境变量 `DEPTHPRO2_MODEL_DIR` 覆盖）
+- 插件日志：`%LOCALAPPDATA%\BAE\YZDepthPro2\plugin.log`（升级用户若已有旧版 `%LOCALAPPDATA%\BAE\DepthPro2\` 数据则自动沿用，可通过 `YZ_DP2_DATA_DIR` / `DEPTHPRO2_DATA_DIR` 覆盖）
+- 守护进程状态：`%LOCALAPPDATA%\BAE\YZDepthPro2\daemon.json`
+- 配置文件：`%LOCALAPPDATA%\BAE\YZDepthPro2\config.json`（可通过环境变量 `DEPTHPRO2_WORKER_DIR` 覆盖）
+- 模型目录：`%LOCALAPPDATA%\BAE\YZDepthPro2\models\`（可通过环境变量 `DEPTHPRO2_MODEL_DIR` 覆盖）
 
 若守护进程未启动或推理失败，插件不会崩溃，而是将原画面直通输出并将原因写入 `plugin.log` 与宿主提示。

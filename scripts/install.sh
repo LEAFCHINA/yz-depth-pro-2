@@ -7,6 +7,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 PLUGIN_PATH=""
 WORKER_DIR=""
+DATA_DIR=""
 MODELS_DIR=""
 SETUP_WORKER=0
 
@@ -18,6 +19,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --worker)
             WORKER_DIR="$2"
+            shift 2
+            ;;
+        --data-dir)
+            DATA_DIR="$2"
             shift 2
             ;;
         --models)
@@ -33,6 +38,7 @@ while [[ $# -gt 0 ]]; do
 Usage: ./scripts/install.sh [options]
   --plugin <path>    Path to YZDepthPro2.plugin bundle (auto-detected if omitted)
   --worker <path>    Path to worker/ directory (defaults to <repo>/worker)
+  --data-dir <path>  Optional custom data directory (defaults to YZDepthPro2 or populated legacy DepthPro2)
   --models <path>    Optional custom models directory
   --setup-worker     Also create worker/.venv via uv (Python 3.12) and install requirements-macos.txt
 EOF
@@ -44,6 +50,11 @@ EOF
             ;;
     esac
 done
+
+is_populated_data_dir() {
+    local d="$1"
+    [[ -d "$d" ]] && { [[ -e "$d/config.json" ]] || [[ -e "$d/models" ]] || [[ -e "$d/daemon.json" ]]; }
+}
 
 if [[ -z "$PLUGIN_PATH" ]]; then
     if [[ -d "$REPO_ROOT/YZDepthPro2.plugin" ]]; then
@@ -79,10 +90,33 @@ if [[ "$SETUP_WORKER" -eq 1 ]]; then
     uv pip install --python "$WORKER_DIR/.venv/bin/python3" -r "$WORKER_DIR/requirements-macos.txt"
 fi
 
-PLUGIN_DEST_DIR="$HOME/Library/Application Support/BAE/Plug-ins/YZDepthPro2"
-STATE_DIR="$HOME/Library/Application Support/BAE/DepthPro2"
+BAE_ROOT="$HOME/Library/Application Support/BAE"
+PLUGINS_ROOT="$BAE_ROOT/Plug-ins"
+PLUGIN_DEST_DIR="$PLUGINS_ROOT/YZDepthPro2"
+LEGACY_PLUGIN_DIR="$PLUGINS_ROOT/DepthPro2"
 DEST_PLUGIN="$PLUGIN_DEST_DIR/YZDepthPro2.plugin"
+
+if [[ -n "$DATA_DIR" ]]; then
+    STATE_DIR="$DATA_DIR"
+elif [[ -n "${YZ_DP2_DATA_DIR:-}" ]]; then
+    STATE_DIR="$YZ_DP2_DATA_DIR"
+elif [[ -n "${DEPTHPRO2_DATA_DIR:-}" ]]; then
+    STATE_DIR="$DEPTHPRO2_DATA_DIR"
+elif is_populated_data_dir "$BAE_ROOT/YZDepthPro2"; then
+    STATE_DIR="$BAE_ROOT/YZDepthPro2"
+elif is_populated_data_dir "$BAE_ROOT/DepthPro2"; then
+    STATE_DIR="$BAE_ROOT/DepthPro2"
+    echo "Info: Reusing existing legacy data directory to preserve downloaded models: $STATE_DIR"
+else
+    STATE_DIR="$BAE_ROOT/YZDepthPro2"
+fi
 CONFIG_PATH="$STATE_DIR/config.json"
+
+# Remove legacy DepthPro2 plugin directory if present so duplicate YZ_DepthPro2 never coexists.
+if [[ -d "$LEGACY_PLUGIN_DIR" ]]; then
+    echo "Removing legacy plug-in directory to avoid duplicate Match Name YZ_DepthPro2: $LEGACY_PLUGIN_DIR"
+    rm -rf "$LEGACY_PLUGIN_DIR"
+fi
 
 mkdir -p "$PLUGIN_DEST_DIR" "$STATE_DIR"
 rm -rf "$DEST_PLUGIN"

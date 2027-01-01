@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::i18n::Lang;
 use crate::ipc;
 
-pub const VERSION_STR: &str = "0.1.2";
+pub const VERSION_STR: &str = "0.1.3";
 pub const PROJECT_URL: &str = "https://apple-aiml-research.github.io/ml-depth-pro-2/";
 pub const GITHUB_URL: &str = "https://github.com/apple-aiml-research/ml-depth-pro-2";
 pub const HF_URL: &str = "https://huggingface.co/apple/DepthPro2";
@@ -1739,9 +1739,11 @@ fn build_confirm_copy(
 #[cfg(target_os = "macos")]
 mod mac {
     use super::*;
-    use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::io::{Read, Write};
+    use std::process::{Child, Command, Stdio};
     use std::sync::atomic::AtomicI32;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     fn applescript_quote(input: &str) -> String {
         let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
@@ -1788,9 +1790,118 @@ mod mac {
         tier: String,
         last_bucket: AtomicI32,
         finished: AtomicBool,
+        cancelled: Arc<AtomicBool>,
+        cancel_child: Arc<Mutex<Option<Child>>>,
     }
 
     impl DownloadProgressWindow {
+        fn dismiss_cancel_dialog(&self) {
+            if let Some(mut child) = self
+                .cancel_child
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+
+        fn spawn_cancel_dialog(
+            lang: Lang,
+            tier: &str,
+            snap: &ProgressSnapshot,
+            cancelled: Arc<AtomicBool>,
+            cancel_child: Arc<Mutex<Option<Child>>>,
+        ) {
+            if std::env::var_os("CI").is_some() || std::env::var_os("YZ_DEPTHPRO2_NO_PROMPT").is_some()
+            {
+                return;
+            }
+            let title = match lang {
+                Lang::ZhCn => format!("YZ Depth pro2 v{VERSION_STR} -- 正在下载 {tier} 模型"),
+                Lang::En => format!("YZ Depth pro2 v{VERSION_STR} -- Downloading {tier} Model"),
+            };
+            let size_line = if snap.total_bytes > 0 {
+                match lang {
+                    Lang::ZhCn => format!("大小：约 {}", format_bytes(snap.total_bytes)),
+                    Lang::En => format!("Size: ~{}", format_bytes(snap.total_bytes)),
+                }
+            } else {
+                String::new()
+            };
+            let body = match lang {
+                Lang::ZhCn => format!(
+                    "正在后台下载 {} 模型文件：{}\n{}\n存放目录：{}\n\n下载完成后本窗口会自动关闭；点击下方按钮可立即中止并删除未完成的临时文件。",
+                    tier, snap.filename, size_line, snap.models_dir
+                ),
+                Lang::En => format!(
+                    "Downloading {} model file: {}\n{}\nDestination: {}\n\nThis window closes automatically when done. Click below to abort and remove the partial file.",
+                    tier, snap.filename, size_line, snap.models_dir
+                ),
+            };
+            let btn_cancel = match lang {
+                Lang::ZhCn => "取消下载",
+                Lang::En => "Cancel Download",
+            };
+            let script = format!(
+                "display dialog {} with title {} buttons {{{}}} default button {}\n",
+                applescript_quote(&body),
+                applescript_quote(&title),
+                applescript_quote(btn_cancel),
+                applescript_quote(btn_cancel),
+            );
+            let Ok(mut child) = Command::new("osascript")
+                .arg("-")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                return;
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(script.as_bytes());
+            }
+            *cancel_child.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+
+            let btn_match = btn_cancel.to_owned();
+            std::thread::spawn(move || {
+                loop {
+                    let outcome = {
+                        let mut guard = cancel_child.lock().unwrap_or_else(|e| e.into_inner());
+                        let Some(ch) = guard.as_mut() else {
+                            return;
+                        };
+                        match ch.try_wait() {
+                            Ok(Some(status)) => {
+                                let finished_child = guard.take();
+                                Some((status, finished_child))
+                            }
+                            Ok(None) => None,
+                            Err(_) => {
+                                let _ = guard.take();
+                                return;
+                            }
+                        }
+                    };
+                    if let Some((status, Some(mut finished_child))) = outcome {
+                        if status.success() {
+                            let mut stdout = String::new();
+                            if let Some(mut out) = finished_child.stdout.take() {
+                                let _ = out.read_to_string(&mut stdout);
+                            }
+                            if stdout.contains(&btn_match) {
+                                cancelled.store(true, Ordering::SeqCst);
+                            }
+                        }
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            });
+        }
+
         pub fn open(lang: Lang, snap: ProgressSnapshot, _parent: Option<()>) -> Self {
             let tier = if snap.tier.is_empty() {
                 "B".to_owned()
@@ -1804,11 +1915,23 @@ mod mac {
             let body = format_stats_line(&snap, lang);
             crate::log::log_line(&format!("macOS notify [start]: {title} | {body}"));
             post_notification(&title, &body);
+
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let cancel_child = Arc::new(Mutex::new(None));
+            Self::spawn_cancel_dialog(
+                lang,
+                &tier,
+                &snap,
+                Arc::clone(&cancelled),
+                Arc::clone(&cancel_child),
+            );
             Self {
                 lang,
                 tier,
                 last_bucket: AtomicI32::new(0),
                 finished: AtomicBool::new(false),
+                cancelled,
+                cancel_child,
             }
         }
 
@@ -1841,10 +1964,11 @@ mod mac {
         }
 
         pub fn is_cancelled(&self) -> bool {
-            false
+            self.cancelled.load(Ordering::SeqCst)
         }
 
         pub fn finish(&self) {
+            self.dismiss_cancel_dialog();
             if self.finished.swap(true, Ordering::SeqCst) {
                 return;
             }
@@ -1858,6 +1982,12 @@ mod mac {
             };
             crate::log::log_line(&format!("macOS notify [done]: {title}"));
             post_notification(&title, &body);
+        }
+    }
+
+    impl Drop for DownloadProgressWindow {
+        fn drop(&mut self) {
+            self.dismiss_cancel_dialog();
         }
     }
 
@@ -1948,9 +2078,6 @@ mod mac {
         abort_check: &mut dyn FnMut() -> bool,
         keepalive: &mut dyn FnMut(),
     ) -> ConfirmResult {
-        use std::io::Read;
-        use std::time::Duration;
-
         let copy = build_confirm_copy(lang, missing, models_dir);
         let body = format!(
             "{}\n{}\n\n{}\n{}\n{}\n\n{}\n{}\n\n{}",

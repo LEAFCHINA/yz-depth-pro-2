@@ -1,27 +1,35 @@
 [CmdletBinding()]
 param(
-    [string]$Version = "0.1.2",
+    [string]$Version = "",
     [string]$OutputDir = ""
 )
 
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $cargoToml = Get-Content -LiteralPath (Join-Path $RepoRoot "plugin\Cargo.toml") -Raw
+    if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+        $Version = $Matches[1]
+    } else {
+        throw "Could not detect version from plugin\Cargo.toml; pass -Version explicitly."
+    }
+}
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {
     $OutputDir = Join-Path $RepoRoot "dist"
 }
 
 $DllPath = Join-Path $RepoRoot "plugin\target\release\depth_pro_2.dll"
-$AexPath = Join-Path $RepoRoot "plugin\target\release\DepthPro2.aex"
+$AexPath = Join-Path $RepoRoot "plugin\target\release\YZDepthPro2.aex"
 
 # Always rebuild release binary with path remapping and stripped debug info so no
 # local usernames or .pdb paths leak into the distributed .aex binary.
 $CargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
 $RustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE ".rustup" }
 $RemapFlags = @(
+    "--remap-path-prefix=$env:USERPROFILE=/user",
     "--remap-path-prefix=$CargoHome=/cargo",
     "--remap-path-prefix=$RustupHome=/rustup",
-    "--remap-path-prefix=$env:USERPROFILE=/user",
     "--remap-path-prefix=$RepoRoot=/src",
     "-C", "link-arg=/DEBUG:NONE"
 )
@@ -29,13 +37,13 @@ $PrevEncodedRustFlags = $env:CARGO_ENCODED_RUSTFLAGS
 $PrevRustFlags = $env:RUSTFLAGS
 $PrevToolchain = $env:RUSTUP_TOOLCHAIN
 try {
-    # CARGO_ENCODED_RUSTFLAGS splits on 0x1f so paths containing spaces (e.g. "My Projects") work intact.
+    # CARGO_ENCODED_RUSTFLAGS splits on 0x1f so paths containing spaces remap intact.
     $env:RUSTFLAGS = $null
     $env:CARGO_ENCODED_RUSTFLAGS = ($RemapFlags -join ([char]0x1f))
     if (-not $env:RUSTUP_TOOLCHAIN) { $env:RUSTUP_TOOLCHAIN = "1.100" }
-    cargo build --manifest-path (Join-Path $RepoRoot "plugin\Cargo.toml") --release
+    cargo build --manifest-path (Join-Path $RepoRoot "plugin\Cargo.toml") --release --lib
     if ($LASTEXITCODE -ne 0) {
-        throw "cargo build --release failed with exit code $LASTEXITCODE"
+        throw "cargo build --release --lib failed with exit code $LASTEXITCODE"
     }
 } finally {
     $env:CARGO_ENCODED_RUSTFLAGS = $PrevEncodedRustFlags
@@ -50,16 +58,21 @@ $Ascii = [System.Text.Encoding]::ASCII.GetString($Bytes)
 if (-not $Ascii.Contains("YZ_DepthPro2") -or -not $Ascii.Contains("MIB8") -or -not $Ascii.Contains("EffectMain")) {
     throw "Refusing to package: Windows PiPL resource or EffectMain export missing inside $AexPath"
 }
-if ($env:USERNAME -and $Ascii.IndexOf($env:USERNAME, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-    throw "Refusing to package: local username leaked inside $AexPath"
+if ($env:USERNAME -and $env:USERNAME.Length -ge 3 -and $env:USERNAME.ToLowerInvariant() -notin @("runner", "admin", "root", "user")) {
+    if ($Ascii.IndexOf($env:USERNAME, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        throw "Refusing to package: local username leaked inside $AexPath"
+    }
 }
-if ($Ascii.IndexOf("depth_pro_2.pdb", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-    throw "Refusing to package: .pdb path leaked inside $AexPath"
+foreach ($pdb in @("depth_pro_2.pdb", "YZDepthPro2.pdb")) {
+    if ($Ascii.IndexOf($pdb, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        throw "Refusing to package: .pdb path ($pdb) leaked inside $AexPath"
+    }
 }
 
 $PkgName = "YZ-Depth-Pro2-v$Version-windows-x64"
 $Stage = Join-Path $OutputDir $PkgName
 $ZipPath = Join-Path $OutputDir "$PkgName.zip"
+$ShaPath = "$ZipPath.sha256"
 
 if (Test-Path $Stage) {
     Remove-Item -Recurse -Force $Stage
@@ -67,9 +80,12 @@ if (Test-Path $Stage) {
 if (Test-Path $ZipPath) {
     Remove-Item -Force $ZipPath
 }
+if (Test-Path $ShaPath) {
+    Remove-Item -Force $ShaPath
+}
 New-Item -ItemType Directory -Force -Path $Stage | Out-Null
 
-Copy-Item -Path $AexPath -Destination (Join-Path $Stage "DepthPro2.aex") -Force
+Copy-Item -Path $AexPath -Destination (Join-Path $Stage "YZDepthPro2.aex") -Force
 foreach ($doc in @("README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "protocol.md")) {
     $src = Join-Path $RepoRoot $doc
     if (Test-Path $src) {
@@ -94,6 +110,9 @@ if (Test-Path $WorkerSrc) {
         if ($_.Extension -in @(".pt", ".pth", ".safetensors", ".onnx", ".engine", ".pyc", ".log")) {
             return
         }
+        if ($_.Name -in @("daemon.json", "config.json", "daemon.lock")) {
+            return
+        }
         $dstFile = Join-Path $WorkerDst $rel
         $dstDir = Split-Path -Parent $dstFile
         if (-not (Test-Path $dstDir)) {
@@ -103,8 +122,29 @@ if (Test-Path $WorkerSrc) {
     }
 }
 
+# Full stage hygiene scan (weights, .pdb, local username, com.adobe.).
+$ForbiddenExts = @(".pt", ".pth", ".safetensors", ".onnx", ".engine", ".pdb")
+$ForbiddenPats = @("com.adobe.", "depth_pro_2.pdb", "YZDepthPro2.pdb")
+if ($env:USERNAME -and $env:USERNAME.Length -ge 3 -and $env:USERNAME.ToLowerInvariant() -notin @("runner", "admin", "root", "user")) {
+    $ForbiddenPats += $env:USERNAME
+}
+Get-ChildItem -Path $Stage -Recurse -File | ForEach-Object {
+    if ($_.Extension.ToLowerInvariant() -in $ForbiddenExts) {
+        throw "Refusing to package: forbidden extension in $($_.FullName)"
+    }
+    $text = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($_.FullName))
+    foreach ($pat in $ForbiddenPats) {
+        if ($text.IndexOf($pat, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            throw "Refusing to package: forbidden pattern '$pat' in $($_.FullName)"
+        }
+    }
+}
+
 Compress-Archive -Path $Stage -DestinationPath $ZipPath -Force
 $Hash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+[System.IO.File]::WriteAllText($ShaPath, "$Hash  $PkgName.zip`n", (New-Object System.Text.UTF8Encoding($false)))
+
 Write-Host "Packaged release : $ZipPath"
+Write-Host "SHA256 file      : $ShaPath"
 Write-Host "SHA256           : $Hash"
 Write-Host "Stage kept at    : $Stage"

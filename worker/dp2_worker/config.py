@@ -69,18 +69,39 @@ FOV_URL = f"{CHECKPOINT_ROOT}/{FOV_FILENAME}"
 FOV_APPROX_BYTES = 93_884_773
 
 
-def default_base_dir() -> Path:
+def _bae_root_dir() -> Path:
     if sys.platform == "win32":
         local_app_data = os.environ.get("LOCALAPPDATA")
         if local_app_data:
-            return Path(local_app_data) / "BAE" / "DepthPro2"
-        return Path.home() / "AppData" / "Local" / "BAE" / "DepthPro2"
+            return Path(local_app_data) / "BAE"
+        return Path.home() / "AppData" / "Local" / "BAE"
     if sys.platform == "darwin":
-        return Path.home() / "Library" / "Application Support" / "BAE" / "DepthPro2"
+        return Path.home() / "Library" / "Application Support" / "BAE"
     xdg_data = os.environ.get("XDG_DATA_HOME")
     if xdg_data:
-        return Path(xdg_data) / "BAE" / "DepthPro2"
-    return Path.home() / ".local" / "share" / "BAE" / "DepthPro2"
+        return Path(xdg_data) / "BAE"
+    return Path.home() / ".local" / "share" / "BAE"
+
+
+def _is_populated_data_dir(path: Path) -> bool:
+    return path.is_dir() and any(
+        (path / marker).exists() for marker in ("config.json", "models", "daemon.json")
+    )
+
+
+def default_base_dir() -> Path:
+    for env_key in ("YZ_DP2_DATA_DIR", "DEPTHPRO2_DATA_DIR"):
+        override = os.environ.get(env_key, "").strip()
+        if override:
+            return Path(override)
+    bae_root = _bae_root_dir()
+    new_dir = bae_root / "YZDepthPro2"
+    legacy_dir = bae_root / "DepthPro2"
+    if _is_populated_data_dir(new_dir):
+        return new_dir
+    if _is_populated_data_dir(legacy_dir):
+        return legacy_dir
+    return new_dir
 
 
 def default_state_file() -> Path:

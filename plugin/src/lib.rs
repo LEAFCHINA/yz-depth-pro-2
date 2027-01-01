@@ -27,7 +27,7 @@ const fn pack_ae_version(major: u32, minor: u32, bug: u32, stage: u32, build: u3
 }
 
 // Must match plugin/build.rs and plugin/src/macos_pipl.rs identically!
-pub(crate) const EFFECT_VERSION: u32 = pack_ae_version(0, 1, 2, 3, 1);
+pub(crate) const EFFECT_VERSION: u32 = pack_ae_version(0, 1, 3, 3, 1);
 // PF_OutFlag_I_DO_DIALOG enables Header "Options..." / "选项..." button.
 // PF_OutFlag_SEND_DO_DIALOG is intentionally OMITTED so it never auto-opens on apply.
 pub(crate) const OUT_FLAGS: ae::PF_OutFlags = (ae::PF_OutFlag_I_DO_DIALOG
@@ -87,12 +87,18 @@ unsafe fn report_progress(in_data: &ae::PF_InData, cur: i32, total: i32) {
     }
 }
 
+enum FetchDepth {
+    Ready(CachedDepth),
+    Declined,
+    HostAborted,
+}
+
 fn infer_or_cached(
     in_data: &ae::PF_InData,
     input: &ae::PF_EffectWorld,
     depth: BitDepth,
     params: &Params,
-) -> Result<Option<CachedDepth>, String> {
+) -> Result<FetchDepth, String> {
     let width = input.width.max(0) as u32;
     let height = input.height.max(0) as u32;
     if width == 0 || height == 0 || input.data.is_null() {
@@ -114,7 +120,7 @@ fn infer_or_cached(
     let key = CacheKey::build(&rgb, width, height, params, &session, frame_idx);
 
     if let Some(hit) = cache().lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return Ok(Some(hit));
+        return Ok(FetchDepth::Ready(hit));
     }
 
     let lang = i18n::detect_language(in_data.pica_basicP);
@@ -138,7 +144,8 @@ fn infer_or_cached(
     };
     let res = match ipc::infer(&spec, &rgb, &mut abort_cb, &mut progress_cb)? {
         ipc::InferOutcome::Ready(r) => r,
-        ipc::InferOutcome::Declined => return Ok(None),
+        ipc::InferOutcome::Declined => return Ok(FetchDepth::Declined),
+        ipc::InferOutcome::HostAborted => return Ok(FetchDepth::HostAborted),
     };
     log::log_line(&format!(
         "inferred {}x{} tier={} mode={} f={:.1}px ms={:.1} reset={}",
@@ -160,7 +167,7 @@ fn infer_or_cached(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(key, entry.clone());
-    Ok(Some(entry))
+    Ok(FetchDepth::Ready(entry))
 }
 
 unsafe fn render_into(
@@ -189,7 +196,7 @@ unsafe fn render_into(
         return ae::PF_Err_NONE as ae::PF_Err;
     };
     match infer_or_cached(in_data, in_w, depth, params) {
-        Ok(Some(cached)) => {
+        Ok(FetchDepth::Ready(cached)) => {
             // SAFETY: Input and output worlds are valid for the duration of render.
             unsafe {
                 postprocess::write_depth_output(
@@ -208,7 +215,7 @@ unsafe fn render_into(
             }
             ae::PF_Err_NONE as ae::PF_Err
         }
-        Ok(None) => {
+        Ok(FetchDepth::Declined) => {
             // User declined or cancelled model download; pass through source silently.
             unsafe {
                 postprocess::copy_passthrough(
@@ -226,6 +233,11 @@ unsafe fn render_into(
                 );
             }
             ae::PF_Err_NONE as ae::PF_Err
+        }
+        Ok(FetchDepth::HostAborted) => {
+            // BAE 0.2.16+ real PF_ABORT: signal PF_Interrupt_CANCEL so scrubbed preview
+            // frames are cleanly superseded instead of flashing raw pass-through output.
+            ae::PF_Interrupt_CANCEL as ae::PF_Err
         }
         Err(err) => {
             log::log_line(&format!("render error (passing through source): {err}"));
@@ -408,7 +420,7 @@ unsafe fn dispatch(
         c if c == ae::PF_Cmd_ABOUT as u32 => {
             write_return_msg(
                 out_data,
-                "YZ Depth pro2 v0.1.2 (YZ Tools)\rMonocular & causal video depth plug-in.\rPlug-in code: MIT. BYO Weights: Apple Research Model License (non-commercial).",
+                "YZ Depth pro2 v0.1.3 (YZ Tools)\rMonocular & causal video depth plug-in.\rPlug-in code: MIT. BYO Weights: Apple Research Model License (non-commercial).",
             );
             ae::PF_Err_NONE as ae::PF_Err
         }
