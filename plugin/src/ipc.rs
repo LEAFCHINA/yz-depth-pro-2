@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::i18n::Lang;
 use crate::log;
 use crate::shm::SharedBuffer;
-use crate::ui::{ConfirmResult, DownloadProgressWindow, ProgressSnapshot};
+use crate::ui::{ConfirmResult, DownloadProgressWindow, EnvMissingAction, ProgressSnapshot};
 
 const MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 const STARTUP_WAIT: Duration = Duration::from_secs(20);
@@ -128,6 +128,37 @@ pub fn clear_declined_downloads() -> usize {
 
 fn is_headless_no_prompt() -> bool {
     std::env::var_os("CI").is_some() || std::env::var_os("YZ_DEPTHPRO2_NO_PROMPT").is_some()
+}
+
+/// Process-wide once-per-session gate for the missing Python environment dialog.
+struct EnvPromptGate {
+    shown: AtomicBool,
+}
+
+impl EnvPromptGate {
+    const fn new() -> Self {
+        Self {
+            shown: AtomicBool::new(false),
+        }
+    }
+
+    fn claim(&self) -> bool {
+        !self.shown.swap(true, Ordering::SeqCst)
+    }
+
+    fn reset(&self) {
+        self.shown.store(false, Ordering::SeqCst);
+    }
+}
+
+static ENV_PROMPT_SHOWN: EnvPromptGate = EnvPromptGate::new();
+
+pub fn reset_env_prompt() {
+    ENV_PROMPT_SHOWN.reset();
+}
+
+pub fn find_worker_dir() -> Option<PathBuf> {
+    locate_worker_dir(read_config().as_ref()).ok()
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -269,7 +300,14 @@ pub struct InferResult {
 pub enum InferOutcome {
     Ready(InferResult),
     Declined,
+    EnvMissing,
     HostAborted,
+}
+
+enum DaemonStartError {
+    EnvMissing,
+    Aborted,
+    Failed(String),
 }
 
 enum AttemptOutcome {
@@ -788,12 +826,15 @@ fn spawn_worker() -> Result<SpawnedProcess, String> {
     Err("worker auto-spawn is only supported on Windows and macOS".into())
 }
 
-fn ensure_daemon(abort_check: &mut dyn FnMut() -> bool) -> Result<DaemonState, String> {
+fn ensure_daemon(abort_check: &mut dyn FnMut() -> bool) -> Result<DaemonState, DaemonStartError> {
     if let Some(state) = read_daemon_state()
         && ping_state(&state)
     {
         *last_spawn_failure().lock().unwrap_or_else(|e| e.into_inner()) = None;
         return Ok(state);
+    }
+    if find_worker_dir().is_none() {
+        return Err(DaemonStartError::EnvMissing);
     }
     if let Some((at, msg)) = last_spawn_failure()
         .lock()
@@ -801,20 +842,20 @@ fn ensure_daemon(abort_check: &mut dyn FnMut() -> bool) -> Result<DaemonState, S
         .clone()
         && at.elapsed() < SPAWN_COOLDOWN
     {
-        return Err(msg);
+        return Err(DaemonStartError::Failed(msg));
     }
     let mut child = match spawn_worker() {
         Ok(c) => c,
         Err(e) => {
             *last_spawn_failure().lock().unwrap_or_else(|e| e.into_inner()) =
                 Some((Instant::now(), e.clone()));
-            return Err(e);
+            return Err(DaemonStartError::Failed(e));
         }
     };
     let deadline = Instant::now() + STARTUP_WAIT;
     while Instant::now() < deadline {
         if abort_check() {
-            return Err("aborted".into());
+            return Err(DaemonStartError::Aborted);
         }
         if let Some(state) = read_daemon_state()
             && ping_state(&state)
@@ -830,7 +871,7 @@ fn ensure_daemon(abort_check: &mut dyn FnMut() -> bool) -> Result<DaemonState, S
             let msg = format!("YZ Depth pro2 daemon exited immediately (exit code: {code})");
             *last_spawn_failure().lock().unwrap_or_else(|e| e.into_inner()) =
                 Some((Instant::now(), msg.clone()));
-            return Err(msg);
+            return Err(DaemonStartError::Failed(msg));
         }
         // Small pulse during wait keeps runner alive under BAE's idle watchdog.
         busy_pulse(8);
@@ -839,7 +880,7 @@ fn ensure_daemon(abort_check: &mut dyn FnMut() -> bool) -> Result<DaemonState, S
     let msg = "timed out waiting for YZ Depth pro2 daemon to start".to_owned();
     *last_spawn_failure().lock().unwrap_or_else(|e| e.into_inner()) =
         Some((Instant::now(), msg.clone()));
-    Err(msg)
+    Err(DaemonStartError::Failed(msg))
 }
 
 pub fn clear_cache(session_id: Option<&str>) {
@@ -1118,8 +1159,27 @@ pub fn infer(
 
     let state = match ensure_daemon(abort_check) {
         Ok(s) => s,
-        Err(e) if e == "aborted" => return Ok(InferOutcome::HostAborted),
-        Err(e) => return Err(e),
+        Err(DaemonStartError::Aborted) => return Ok(InferOutcome::HostAborted),
+        Err(DaemonStartError::EnvMissing) => {
+            if !is_headless_no_prompt() && ENV_PROMPT_SHOWN.claim() {
+                log::log_line("Python runtime missing; showing one-time guidance dialog");
+                let mut keepalive = || busy_pulse(10);
+                match crate::ui::show_env_missing_dialog(spec.lang, abort_check, &mut keepalive) {
+                    EnvMissingAction::OpenHelp => {
+                        // Spawn on a detached thread so SMART_RENDER returns immediately
+                        // without triggering BAE's Patience::FRAME idle-CPU watchdog.
+                        let lang = spec.lang;
+                        std::thread::spawn(move || crate::ui::show_help_dialog(lang));
+                    }
+                    EnvMissingAction::Aborted => return Ok(InferOutcome::HostAborted),
+                    EnvMissingAction::Close => {}
+                }
+            } else {
+                log::log_line("Python runtime missing; passing through without repeating dialog");
+            }
+            return Ok(InferOutcome::EnvMissing);
+        }
+        Err(DaemonStartError::Failed(e)) => return Err(e),
     };
     let req_id = REQ_COUNTER.fetch_add(1, Ordering::Relaxed);
     let shm_name = crate::shm::alloc_shm_name(req_id);
@@ -1407,5 +1467,16 @@ mod tests {
                 allow_download: false
             }
         );
+    }
+
+    #[test]
+    fn env_prompt_gate_suppresses_repeats_until_reset() {
+        let gate = EnvPromptGate::new();
+        assert!(gate.claim(), "first missing-env check should show dialog");
+        assert!(!gate.claim(), "subsequent frames must suppress repeat popup");
+        assert!(!gate.claim(), "suppression must persist across renders");
+        gate.reset();
+        assert!(gate.claim(), "Clear Cache reset must allow showing once again");
+        assert!(!gate.claim(), "must suppress again after re-shown");
     }
 }

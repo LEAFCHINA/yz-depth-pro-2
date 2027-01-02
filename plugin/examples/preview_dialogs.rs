@@ -3,6 +3,7 @@
 //!   cargo run --example preview_dialogs -- --help --lang zh [--auto-close-ms 3000]
 //!   cargo run --example preview_dialogs -- --progress --lang zh [--auto-close-ms 3000]
 //!   cargo run --example preview_dialogs -- --confirm --lang zh [--auto-close-ms 3000]
+//!   cargo run --example preview_dialogs -- --env-missing --lang zh [--auto-close-ms 3000]
 
 #[cfg(windows)]
 fn main() {
@@ -13,7 +14,7 @@ fn main() {
     use depth_pro_2::ipc::MissingCheckpoint;
     use depth_pro_2::ui::{
         DownloadProgressWindow, ProgressSnapshot, confirm_model_download_with_timeout,
-        show_help_dialog_with_timeout,
+        show_env_missing_dialog_with_timeout, show_help_dialog_with_timeout,
     };
 
     let args: Vec<String> = env::args().skip(1).collect();
@@ -27,6 +28,7 @@ fn main() {
             "--help" => mode = "help",
             "--progress" => mode = "progress",
             "--confirm" => mode = "confirm",
+            "--env-missing" => mode = "env-missing",
             "--lang" => {
                 if let Some(v) = args.get(i + 1)
                     && let Some(parsed) = Lang::parse_tag(v)
@@ -93,6 +95,17 @@ fn main() {
                 &mut noop,
             );
             println!("confirm_result={res:?}");
+        }
+        "env-missing" => {
+            let mut no_abort = || false;
+            let mut noop = || {};
+            let act = show_env_missing_dialog_with_timeout(
+                lang,
+                auto_close_ms,
+                &mut no_abort,
+                &mut noop,
+            );
+            println!("env_missing_action={act:?}");
         }
         _ => {
             show_help_dialog_with_timeout(lang, auto_close_ms);

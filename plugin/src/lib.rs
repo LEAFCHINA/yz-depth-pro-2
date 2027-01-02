@@ -27,7 +27,7 @@ const fn pack_ae_version(major: u32, minor: u32, bug: u32, stage: u32, build: u3
 }
 
 // Must match plugin/build.rs and plugin/src/macos_pipl.rs identically!
-pub(crate) const EFFECT_VERSION: u32 = pack_ae_version(0, 1, 3, 3, 1);
+pub(crate) const EFFECT_VERSION: u32 = pack_ae_version(0, 1, 4, 3, 1);
 // PF_OutFlag_I_DO_DIALOG enables Header "Options..." / "选项..." button.
 // PF_OutFlag_SEND_DO_DIALOG is intentionally OMITTED so it never auto-opens on apply.
 pub(crate) const OUT_FLAGS: ae::PF_OutFlags = (ae::PF_OutFlag_I_DO_DIALOG
@@ -144,7 +144,9 @@ fn infer_or_cached(
     };
     let res = match ipc::infer(&spec, &rgb, &mut abort_cb, &mut progress_cb)? {
         ipc::InferOutcome::Ready(r) => r,
-        ipc::InferOutcome::Declined => return Ok(FetchDepth::Declined),
+        ipc::InferOutcome::Declined | ipc::InferOutcome::EnvMissing => {
+            return Ok(FetchDepth::Declined);
+        }
         ipc::InferOutcome::HostAborted => return Ok(FetchDepth::HostAborted),
     };
     log::log_line(&format!(
@@ -420,7 +422,7 @@ unsafe fn dispatch(
         c if c == ae::PF_Cmd_ABOUT as u32 => {
             write_return_msg(
                 out_data,
-                "YZ Depth pro2 v0.1.3 (YZ Tools)\rMonocular & causal video depth plug-in.\rPlug-in code: MIT. BYO Weights: Apple Research Model License (non-commercial).",
+                "YZ Depth pro2 v0.1.4 (YZ Tools)\rMonocular & causal video depth plug-in.\rPlug-in code: MIT. BYO Weights: Apple Research Model License (non-commercial).",
             );
             ae::PF_Err_NONE as ae::PF_Err
         }
@@ -449,9 +451,10 @@ unsafe fn dispatch(
                     cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
                     ipc::clear_cache(None);
                     let reenabled = ipc::clear_declined_downloads();
+                    ipc::reset_env_prompt();
                     out_data.out_flags |= ae::PF_OutFlag_FORCE_RERENDER as ae::PF_OutFlags;
                     log::log_line(&format!(
-                        "cache cleared by user button (re-enabled {reenabled} declined download tier(s))"
+                        "cache cleared by user button (re-enabled {reenabled} declined download tier(s), reset env prompt)"
                     ));
                 } else if u.param_index == PARAM_HELP_MODELS {
                     let lang = i18n::detect_language(in_data.pica_basicP);

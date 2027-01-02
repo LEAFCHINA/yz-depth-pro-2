@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Build, ad-hoc sign, leak-scan, and package YZ Depth pro2 for macOS Apple Silicon (arm64).
-VERSION="${1:-0.1.3}"
+VERSION="${1:-0.1.4}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 OUTPUT_DIR="${2:-$REPO_ROOT/dist}"
@@ -94,15 +94,23 @@ echo "=== Ad-hoc signing bundle (no hardened runtime for BAE compatibility) ==="
 codesign --force --deep --sign - "$BUNDLE"
 codesign --verify --deep --strict "$BUNDLE"
 
-# Copy docs and installer.
+# Copy docs, root double-click launchers, and installer/uninstaller scripts.
+for launcher in Install.command Uninstall.command; do
+    if [[ -f "$REPO_ROOT/$launcher" ]]; then
+        cp "$REPO_ROOT/$launcher" "$STAGE/$launcher"
+        chmod 755 "$STAGE/$launcher"
+    fi
+done
 for doc in README.md LICENSE THIRD_PARTY_NOTICES.md protocol.md; do
     if [[ -f "$REPO_ROOT/$doc" ]]; then
         cp "$REPO_ROOT/$doc" "$STAGE/$doc"
     fi
 done
 mkdir -p "$STAGE/scripts"
-cp "$REPO_ROOT/scripts/install.sh" "$STAGE/scripts/install.sh"
-chmod 755 "$STAGE/scripts/install.sh"
+for sc in install.sh uninstall.sh; do
+    cp "$REPO_ROOT/scripts/$sc" "$STAGE/scripts/$sc"
+    chmod 755 "$STAGE/scripts/$sc"
+done
 
 # Copy worker source without venv, caches, logs, daemon state, or model weights.
 /usr/bin/python3 - "$REPO_ROOT/worker" "$STAGE/worker" <<'PY'

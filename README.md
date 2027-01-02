@@ -27,6 +27,7 @@
 - **首次下载确认与非商业许可提示（v0.1.2）**：缺失模型权重时不再静默自动下载，而是先弹出原生中英文确认框，列出待下载文件、总大小、Apple CDN 来源、SHA-256 校验说明及 Apple `LICENSE_MODEL` 仅限非商业研究声明。点击 **取消 / Cancel** 或在下载中途取消后，不会在后续帧刷新时自动重试；如需重新启用，点击参数 `#15` **清理缓存 / Clear Cache** 或手动放入模型文件即可。
 - **强制 SHA-256 完整性校验（v0.1.2）**：所有 5 个官方 Apple CDN `.pt` 权重均内置真实 SHA-256；下载流写入 `.part` 临时文件并在替换前强校验（失败即删 `.part`），加载既有本地权重前同样校验一次（缓存 `(路径, 大小, mtime)`，无逐帧开销）。
 - **原生下载进度窗与取消按钮**：确认下载后自动弹出原生 Win32 进度条（macOS 同时显示带 **取消下载 / Cancel Download** 按钮的可中止对话框与分段通知），实时显示已下载大小、总大小、下载速度、剩余时间、文件名与保存目录，点击 **取消 / Cancel** 可立即中止并清理 `.part` 临时文件，且不再自动重试。
+- **一键安装与缺失环境引导（v0.1.4）**：发布包内置 **`Install.bat` / `Uninstall.bat`**（Windows）与 **`Install.command` / `Uninstall.command`**（macOS），双击即可自动托管 `worker/` 到数据目录（装完可安全删除下载文件夹），自动检测 NVIDIA GPU（`cu128`）或 CPU 与 `uv` 工具，并在安装前给出透明确认（不修改系统全局 Python、不提前下载模型权重）。若手动只复制了插件文件，首次渲染会弹出一次原生中英文引导提示（可在 `#16` 帮助弹窗直接查看 Python 环境状态）。
 - **实时中断响应（BAE 0.2.16+）**：宿主触发 `PF_ABORT` 时直接返回 `PF_Interrupt_CANCEL`，拖动时间轴预览时干净丢弃过期帧，不闪烁未处理的原画面。
 - **版本与模型帮助弹窗**：点击效果控件标题栏的 **选项... / Options...** 或参数 `#16` **版本与模型下载... / Version & Downloads...**，查看当前版本、守护进程/GPU 状态、本地 5 个模型权重下载状态、精确存放目录与官方直链，一键打开文件夹、打开下载页或复制全部链接（不会在添加效果时自动弹出）。
 - **单进程保护与看门狗兼容**：不启用 `PF_OutFlag2_SUPPORTS_THREADED_RENDERING`，保证单一 runner 避免显存与 KV-Cache 竞争；首次下载/加载通过实时进度帧与轻量保活脉冲配合 `PF_ABORT` 检查，防止触发宿主 30 秒空闲 CPU 看门狗。
@@ -41,34 +42,42 @@
 
 ## 安装与使用 / Install & Usage
 
-### 1. 创建隔离的 Python 3.12 CUDA 环境（解压发布包用户必做 / Required for Zip Users）
+### 方式一：一键安装（推荐所有用户 / Recommended One-Click Install）
+
+1. 从 [Releases](https://github.com/LEAFCHINA/yz-depth-pro-2/releases) 下载对应系统的压缩包并**完整解压**。
+2. 先关闭 BAE，然后双击运行解压目录根目录的：
+   - **Windows x64**：**`Install.bat`**
+   - **macOS Apple Silicon (`arm64`)**：**`Install.command`**（首次若提示“无法打开”，请右键选择“打开”，或在终端执行 `xattr -cr Install.command Uninstall.command scripts/`）
+3. 安装脚本会先展示**安装计划**（插件路径、独立托管的 `worker/` 路径、检测到的显卡/后端、是否需要安装 `uv`），明确提示**不会修改系统全局 Python** 且**不会提前下载模型权重**，确认后自动完成全部环境配置。
+4. 安装完成后，**你可以安全删除下载的压缩包和解压目录**，不会影响插件运行。
+5. 重新打开 BAE，在 **效果 ▸ YZ Tools ▸ YZ Depth pro2** 中添加效果；卸载时双击 **`Uninstall.bat`** 或 **`Uninstall.command`**（默认保留已下载的 `models\` 模型权重）。
+
+<details>
+<summary>方式二：高级 / 手动安装（开发者）/ Advanced Manual Install</summary>
+
+#### Windows 源码或手动创建环境
 
 ```powershell
 cd worker
 uv venv --python 3.12
-uv pip install --python .\.venv\Scripts\python.exe torch==2.11.0+cu128 torchvision==0.26.0+cu128 --index-url https://download.pytorch.org/whl/cu128
 uv pip install --python .\.venv\Scripts\python.exe -r requirements.txt
+uv pip install --python .\.venv\Scripts\python.exe torch==2.11.0+cu128 torchvision==0.26.0+cu128 --index-url https://download.pytorch.org/whl/cu128 --reinstall-package torch --reinstall-package torchvision
 cd ..
+
+# 源码目录安装（默认复用仓库内 worker，不复制 .venv）：
+.\scripts\install.ps1
+
+# 或指定托管副本 / 自定义模型目录：
+.\scripts\install.ps1 -Managed -SetupWorker -ModelsDir "D:\models\depthpro2"
 ```
 
 > RTX 50 系（Blackwell `sm_120`）必须安装 `cu128` 版 PyTorch；不要直接运行未指定 `--index-url` 的 `pip install torchvision`，否则可能将 `torch+cu128` 覆盖为 CPU 版。
 
-### 2. 安装插件
+安装完成后，重启 BAE 或在 **首选项 ▸ 插件和脚本文件夹** 点击 **重新查找**，在 **效果 ▸ YZ Tools ▸ YZ Depth pro2** 中添加效果。
 
-```powershell
-# 安装插件到 %LOCALAPPDATA%\BAE\Plug-ins\YZDepthPro2\ 并写入守护进程配置（自动移除旧版 DepthPro2.aex 防重复）
-.\scripts\install.ps1
+</details>
 
-# 如需指定已构建好的 YZDepthPro2.aex、worker 目录或模型目录：
-.\scripts\install.ps1 -WorkerDir "C:\path\to\worker" -ModelsDir "D:\models\depthpro2"
-```
-
-安装完成后：
-
-1. 重启 BAE，或在 **首选项 ▸ 插件和脚本文件夹** 点击 **重新查找**。
-2. 在 **效果 ▸ YZ Tools ▸ YZ Depth pro2** 中添加效果。
-3. 插件在升级 BAE 时不会丢失（安装在 `%LOCALAPPDATA%\BAE\Plug-ins\YZDepthPro2\YZDepthPro2.aex`）。
-4. 若之后切换了 BAE 的界面语言，BAE 会缓存参数名：删除 `%LOCALAPPDATA%\BAE\Cache\aex-plugins.json` 后重启 BAE 即可刷新为新语言。
+> 切换 BAE 界面语言后，BAE 会缓存参数名：删除 `%LOCALAPPDATA%\BAE\Cache\aex-plugins.json`（Windows）或 `~/Library/Caches/BAE/aex-plugins.json`（macOS）后重启 BAE 即可刷新为新语言。
 
 ## 参数说明 / Parameters
 
@@ -106,7 +115,7 @@ Copy-Item plugin\target\release\depth_pro_2.dll plugin\target\release\YZDepthPro
 <path\to\BAE>\bae-aex-runner.exe try --discover plugin\target\release\YZDepthPro2.aex
 
 # 生成干净的开源发布包（自动剥离调试符号、重映射路径、排除权重与缓存，并输出 .sha256）
-.\scripts\package_release.ps1 -Version "0.1.3"
+.\scripts\package_release.ps1 -Version "0.1.4"
 ```
 
 ## macOS Apple Silicon (`arm64`) 安装与说明
@@ -146,7 +155,7 @@ cd ..
 - 插件目录：`~/Library/Application Support/BAE/Plug-ins/YZDepthPro2/YZDepthPro2.plugin`
 - 日志/配置/状态：`~/Library/Application Support/BAE/YZDepthPro2/`（`plugin.log`、`config.json`、`daemon.json`、`daemon.lock`、`models/`；若旧版 `DepthPro2/` 已存在数据则自动沿用，可通过 `YZ_DP2_DATA_DIR` / `DEPTHPRO2_DATA_DIR` 覆盖）
 - 语言缓存刷新：切换 BAE 界面语言后，删除 `~/Library/Caches/BAE/aex-plugins.json` 并重启 BAE。
-- 从源码打包：`bash scripts/package_macos.sh 0.1.3`（输出 `dist/YZ-Depth-Pro2-v0.1.3-macos-arm64.zip` 与 `.sha256`）。
+- 从源码打包：`bash scripts/package_macos.sh 0.1.4`（输出 `dist/YZ-Depth-Pro2-v0.1.4-macos-arm64.zip` 与 `.sha256`）。
 
 ## 插件市场说明 / Marketplace Notes
 
@@ -161,8 +170,10 @@ BAE 插件市场的 `.baeplugin` 格式仅接收声明式 WGSL 效果、预设�
 - `plugin/`：Rust 插件源码（Windows `build.rs` PE `PiPL` + macOS `macos_pipl.rs` / `gen_macos_rsrc` Carbon `.rsrc`）
 - `worker/`：独立 `uv` Python 3.12 推理守护进程（Windows CUDA / macOS MPS & CPU）
 - `protocol.md`：TCP + Shared Memory（v1 / v1.1）协议规范
-- `scripts/install.ps1` / `scripts/install.sh`：Windows / macOS 安装脚本
-- `scripts/package_release.ps1` / `scripts/package_macos.sh`：发布 zip 打包脚本（自动排除权重与缓存）
+- `Install.bat` / `Uninstall.bat`：Windows 双击一键安装/卸载入口
+- `Install.command` / `Uninstall.command`：macOS 双击一键安装/卸载入口
+- `scripts/install.ps1` / `scripts/uninstall.ps1` / `scripts/install.sh` / `scripts/uninstall.sh`：Windows / macOS 安装与卸载脚本（托管 `worker/`、默认保留 `models\`）
+- `scripts/package_release.ps1` / `scripts/package_macos.sh`：发布 zip 打包脚本（自动排除权重与缓存，并输出 `.sha256`）
 - `.github/workflows/build-macos.yml`：macOS `macos-15` 构建、签名、`bae-aex-runner` 冒烟与 `pytest` 工作流
 
 ## 日志与排查 / Troubleshooting

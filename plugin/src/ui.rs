@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::i18n::Lang;
 use crate::ipc;
 
-pub const VERSION_STR: &str = "0.1.3";
+pub const VERSION_STR: &str = "0.1.4";
 pub const PROJECT_URL: &str = "https://apple-aiml-research.github.io/ml-depth-pro-2/";
 pub const GITHUB_URL: &str = "https://github.com/apple-aiml-research/ml-depth-pro-2";
 pub const HF_URL: &str = "https://huggingface.co/apple/DepthPro2";
@@ -63,6 +63,13 @@ pub fn model_filename_for_tier(tier: &str) -> Option<&'static str> {
 pub enum ConfirmResult {
     Approved,
     Declined,
+    Aborted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnvMissingAction {
+    Close,
+    OpenHelp,
     Aborted,
 }
 
@@ -287,6 +294,8 @@ mod win {
     const ID_CLOSE: isize = 2004;
     const ID_AGREE: isize = 3001;
     const ID_CONFIRM_CANCEL: isize = 3002;
+    const ID_ENV_HELP: isize = 4001;
+    const ID_ENV_CLOSE: isize = 4002;
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -969,6 +978,7 @@ mod win {
         };
         let models_status = build_models_status_text(&models_dir, lang);
         let urls_text = build_urls_text(&models_dir, lang);
+        let env_summary = build_env_status_line(lang);
 
         // SAFETY: Standard Win32 dialog window creation and modal message pump.
         unsafe {
@@ -976,7 +986,7 @@ mod win {
             register_help_class(hinst);
             let dpi = system_dpi();
             let cw = scale(690, dpi);
-            let ch = scale(550, dpi);
+            let ch = scale(574, dpi);
             let (x, y) = center_rect(cw, ch);
             let cls = wide("YZDepthPro2HelpWnd");
             let title = match lang {
@@ -1002,7 +1012,7 @@ mod win {
             }
             let dpi = window_dpi(hwnd);
             let cw = scale(690, dpi);
-            let ch = scale(550, dpi);
+            let ch = scale(574, dpi);
             let (x, y) = center_rect(cw, ch);
             SetWindowPos(
                 hwnd,
@@ -1079,7 +1089,19 @@ mod win {
                 hinst,
             );
             set_font(status_lbl, font_normal);
-            cur_y += scale(38, dpi);
+            cur_y += scale(34, dpi);
+
+            let env_lbl = create_child(
+                "STATIC",
+                &env_summary,
+                SS_LEFT | SS_NOPREFIX | SS_PATHELLIPSIS,
+                (pad, cur_y, inner_w, scale(19, dpi)),
+                hwnd,
+                0,
+                hinst,
+            );
+            set_font(env_lbl, font_normal);
+            cur_y += scale(26, dpi);
 
             let dir_hdr_txt = match lang {
                 Lang::ZhCn => "模型存放目录（放到这里，保持原文件名）：",
@@ -1649,12 +1671,376 @@ mod win {
         let _ = join.join();
         result
     }
+
+    // ------------------------------------------------------------------
+    // Modal Missing-Environment Guidance Dialog (Once per Session)
+    // ------------------------------------------------------------------
+
+    struct EnvDialogState {
+        result_tx: mpsc::Sender<EnvMissingAction>,
+        sent: bool,
+        font_normal: HFONT,
+        font_bold: HFONT,
+        font_title: HFONT,
+    }
+
+    impl EnvDialogState {
+        fn send_once(&mut self, act: EnvMissingAction) {
+            if !self.sent {
+                self.sent = true;
+                let _ = self.result_tx.send(act);
+            }
+        }
+    }
+
+    unsafe extern "system" fn env_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        // SAFETY: GWLP_USERDATA points to EnvDialogState living for the whole message loop.
+        unsafe {
+            let st_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut EnvDialogState;
+            match msg {
+                WM_COMMAND => {
+                    let id = (wparam & 0xFFFF) as isize;
+                    if let Some(st) = st_ptr.as_mut() {
+                        match id {
+                            ID_ENV_HELP => {
+                                st.send_once(EnvMissingAction::OpenHelp);
+                                DestroyWindow(hwnd);
+                            }
+                            ID_ENV_CLOSE => {
+                                st.send_once(EnvMissingAction::Close);
+                                DestroyWindow(hwnd);
+                            }
+                            _ => {}
+                        }
+                    }
+                    0
+                }
+                WM_APP_CLOSE => {
+                    if let Some(st) = st_ptr.as_mut() {
+                        st.send_once(EnvMissingAction::Aborted);
+                    }
+                    DestroyWindow(hwnd);
+                    0
+                }
+                WM_CLOSE => {
+                    if let Some(st) = st_ptr.as_mut() {
+                        st.send_once(EnvMissingAction::Close);
+                    }
+                    DestroyWindow(hwnd);
+                    0
+                }
+                WM_TIMER if wparam == TIMER_AUTO_CLOSE => {
+                    if let Some(st) = st_ptr.as_mut() {
+                        st.send_once(EnvMissingAction::Close);
+                    }
+                    DestroyWindow(hwnd);
+                    0
+                }
+                WM_DESTROY => {
+                    if let Some(st) = st_ptr.as_ref() {
+                        for f in [st.font_normal, st.font_bold, st.font_title] {
+                            if !f.is_null() {
+                                DeleteObject(f as HGDIOBJ);
+                            }
+                        }
+                    }
+                    if let Some(st) = st_ptr.as_mut() {
+                        st.send_once(EnvMissingAction::Close);
+                    }
+                    PostQuitMessage(0);
+                    0
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+        }
+    }
+
+    fn register_env_class(hinst: HINSTANCE) {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            let cls = wide("YZDepthPro2EnvWnd");
+            // SAFETY: Registering static guidance dialog window class once.
+            unsafe {
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    style: 0,
+                    lpfnWndProc: Some(env_wnd_proc),
+                    cbClsExtra: 0,
+                    cbWndExtra: 0,
+                    hInstance: hinst,
+                    hIcon: ptr::null_mut(),
+                    hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
+                    hbrBackground: (COLOR_BTNFACE + 1) as HBRUSH,
+                    lpszMenuName: ptr::null(),
+                    lpszClassName: cls.as_ptr(),
+                    hIconSm: ptr::null_mut(),
+                };
+                RegisterClassExW(&wc);
+            }
+        });
+    }
+
+    pub fn show_env_missing_dialog_with_timeout(
+        lang: Lang,
+        auto_close_ms: Option<u64>,
+        abort_check: &mut dyn FnMut() -> bool,
+        keepalive: &mut dyn FnMut(),
+    ) -> EnvMissingAction {
+        let copy = build_env_missing_copy(lang);
+        let (tx, rx) = mpsc::channel::<EnvMissingAction>();
+        let hwnd_slot = Arc::new(AtomicIsize::new(0));
+        let abort_flag = Arc::new(AtomicBool::new(false));
+        let hwnd_thread = Arc::clone(&hwnd_slot);
+        let abort_thread = Arc::clone(&abort_flag);
+
+        let join = std::thread::spawn(move || {
+            // SAFETY: Standard Win32 dialog window creation and modal message pump.
+            unsafe {
+                let hinst = GetModuleHandleW(ptr::null());
+                register_env_class(hinst);
+                let dpi = system_dpi();
+                let cw = scale(540, dpi);
+                let ch = scale(286, dpi);
+                let (x, y) = center_rect(cw, ch);
+                let cls_w = wide("YZDepthPro2EnvWnd");
+                let title_w = wide(&copy.title);
+                let hwnd = CreateWindowExW(
+                    WS_EX_TOPMOST,
+                    cls_w.as_ptr(),
+                    title_w.as_ptr(),
+                    WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+                    x,
+                    y,
+                    cw + scale(16, dpi),
+                    ch + scale(39, dpi),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    hinst,
+                    ptr::null(),
+                );
+                if hwnd.is_null() {
+                    let _ = tx.send(EnvMissingAction::Close);
+                    return;
+                }
+                hwnd_thread.store(hwnd as isize, Ordering::SeqCst);
+                if abort_thread.load(Ordering::SeqCst) {
+                    let _ = tx.send(EnvMissingAction::Aborted);
+                    DestroyWindow(hwnd);
+                    return;
+                }
+
+                let dpi = window_dpi(hwnd);
+                let cw = scale(540, dpi);
+                let ch = scale(286, dpi);
+                let (x, y) = center_rect(cw, ch);
+                SetWindowPos(
+                    hwnd,
+                    ptr::null_mut(),
+                    x,
+                    y,
+                    cw + scale(16, dpi),
+                    ch + scale(39, dpi),
+                    0,
+                );
+                let font_normal = make_font(lang, dpi, 9, false);
+                let font_bold = make_font(lang, dpi, 9, true);
+                let font_title = make_font(lang, dpi, 12, true);
+
+                let pad = scale(18, dpi);
+                let inner_w = cw - pad * 2;
+                let mut cur_y = scale(16, dpi);
+
+                let heading = create_child(
+                    "STATIC",
+                    &copy.heading,
+                    SS_LEFT | SS_NOPREFIX,
+                    (pad, cur_y, inner_w, scale(26, dpi)),
+                    hwnd,
+                    0,
+                    hinst,
+                );
+                set_font(heading, font_title);
+                cur_y += scale(32, dpi);
+
+                let body_edit = create_child(
+                    "EDIT",
+                    &copy.body_win,
+                    WS_BORDER | ES_MULTILINE as u32 | ES_READONLY as u32,
+                    (pad, cur_y, inner_w, scale(138, dpi)),
+                    hwnd,
+                    0,
+                    hinst,
+                );
+                set_font(body_edit, font_normal);
+                cur_y += scale(148, dpi);
+
+                let note_lbl = create_child(
+                    "STATIC",
+                    copy.note,
+                    SS_LEFT | SS_NOPREFIX,
+                    (pad, cur_y, inner_w, scale(28, dpi)),
+                    hwnd,
+                    0,
+                    hinst,
+                );
+                set_font(note_lbl, font_normal);
+
+                let btn_h = scale(32, dpi);
+                let btn_y = ch - btn_h - scale(14, dpi);
+                let close_w = scale(92, dpi);
+                let help_w = scale(164, dpi);
+                let gap = scale(10, dpi);
+                let right_x = pad + inner_w;
+
+                let btn_close = create_child(
+                    "BUTTON",
+                    copy.btn_close,
+                    BS_DEFPUSHBUTTON as u32 | WS_TABSTOP,
+                    (right_x - close_w, btn_y, close_w, btn_h),
+                    hwnd,
+                    ID_ENV_CLOSE,
+                    hinst,
+                );
+                let btn_help_txt = copy.btn_help.replace('&', "&&");
+                let btn_help = create_child(
+                    "BUTTON",
+                    &btn_help_txt,
+                    BS_PUSHBUTTON as u32 | WS_TABSTOP,
+                    (right_x - close_w - gap - help_w, btn_y, help_w, btn_h),
+                    hwnd,
+                    ID_ENV_HELP,
+                    hinst,
+                );
+                set_font(btn_help, font_bold);
+                set_font(btn_close, font_normal);
+
+                let mut state = Box::new(EnvDialogState {
+                    result_tx: tx,
+                    sent: false,
+                    font_normal,
+                    font_bold,
+                    font_title,
+                });
+                SetWindowLongPtrW(
+                    hwnd,
+                    GWLP_USERDATA,
+                    std::ptr::from_mut(state.as_mut()) as isize,
+                );
+                ShowWindow(hwnd, SW_SHOW);
+                UpdateWindow(hwnd);
+                if let Some(ms) = auto_close_ms {
+                    SetTimer(hwnd, TIMER_AUTO_CLOSE, ms as u32, None);
+                }
+
+                let mut msg: MSG = std::mem::zeroed();
+                while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+                    if msg.message == windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN
+                        && msg.wParam == VK_ESCAPE
+                    {
+                        state.send_once(EnvMissingAction::Close);
+                        DestroyWindow(hwnd);
+                        continue;
+                    }
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                hwnd_thread.store(0, Ordering::SeqCst);
+                drop(state);
+            }
+        });
+
+        let result = loop {
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(act) => break act,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if abort_check() {
+                        abort_flag.store(true, Ordering::SeqCst);
+                        let raw = hwnd_slot.load(Ordering::SeqCst);
+                        if raw != 0 {
+                            // SAFETY: Valid active dialog window handle posted from caller thread.
+                            unsafe { PostMessageW(raw as HWND, WM_APP_CLOSE, 0, 0) };
+                        }
+                        break EnvMissingAction::Aborted;
+                    }
+                    keepalive();
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break EnvMissingAction::Close,
+            }
+        };
+        let _ = join.join();
+        result
+    }
 }
 
 #[cfg(windows)]
 pub use win::{
-    DownloadProgressWindow, confirm_model_download_with_timeout, show_help_dialog_with_timeout,
+    DownloadProgressWindow, confirm_model_download_with_timeout,
+    show_env_missing_dialog_with_timeout, show_help_dialog_with_timeout,
 };
+
+fn build_env_status_line(lang: Lang) -> String {
+    match ipc::find_worker_dir() {
+        Some(dir) => match lang {
+            Lang::ZhCn => format!("Python 环境: 已就绪 ({})", dir.display()),
+            Lang::En => format!("Python Runtime: Ready ({})", dir.display()),
+        },
+        None => {
+            let launcher = if cfg!(target_os = "macos") {
+                "Install.command"
+            } else {
+                "Install.bat"
+            };
+            match lang {
+                Lang::ZhCn => format!("Python 环境: 未安装（请关闭 BAE 并双击安装包里的 {launcher}）"),
+                Lang::En => format!("Python Runtime: Not installed (close BAE and run {launcher})"),
+            }
+        }
+    }
+}
+
+struct EnvMissingCopy {
+    title: String,
+    heading: String,
+    body_win: String,
+    note: &'static str,
+    btn_help: &'static str,
+    btn_close: &'static str,
+}
+
+fn build_env_missing_copy(lang: Lang) -> EnvMissingCopy {
+    let launcher = if cfg!(target_os = "macos") {
+        "Install.command"
+    } else {
+        "Install.bat"
+    };
+    match lang {
+        Lang::ZhCn => EnvMissingCopy {
+            title: format!("YZ Depth pro2 v{VERSION_STR} -- 缺少推理环境"),
+            heading: "尚未安装 Depth Pro 2 Python 推理环境".to_owned(),
+            body_win: format!(
+                "检测到您可能只复制了插件文件，尚未完成首次环境配置。\r\n\r\n解决步骤：\r\n1. 先完全关闭 BAE；\r\n2. 打开下载的发布包解压目录，双击运行 {launcher}；\r\n3. 安装完成后可安全删除压缩包与解压目录，再重新打开 BAE。"
+            ),
+            note: "提示：本弹窗在当前会话内仅提醒一次；如需重新检测，可点击参数中的「清理缓存」。",
+            btn_help: "打开帮助与模型",
+            btn_close: "关闭",
+        },
+        Lang::En => EnvMissingCopy {
+            title: format!("YZ Depth pro2 v{VERSION_STR} -- Runtime Not Installed"),
+            heading: "Depth Pro 2 Python Runtime Not Found".to_owned(),
+            body_win: format!(
+                "It looks like the plug-in binary was copied without running first-time setup.\r\n\r\nHow to fix:\r\n1. Close BAE completely;\r\n2. Open the extracted release folder and double-click {launcher};\r\n3. Once finished, you may safely delete the downloaded folder and relaunch BAE."
+            ),
+            note: "Note: This notice shows once per session. Click \"Clear Cache\" to re-check.",
+            btn_help: "Open Help & Models",
+            btn_close: "Close",
+        },
+    }
+}
 
 struct ConfirmCopy {
     title: String,
@@ -2028,12 +2414,13 @@ mod mac {
 
         let models_text = build_models_status_text(&models_dir, lang).replace("\r\n", "\n");
         let urls_text = build_urls_text(&models_dir, lang).replace("\r\n", "\n");
+        let env_line = build_env_status_line(lang);
         let title = match lang {
             Lang::ZhCn => format!("YZ Depth pro2 v{VERSION_STR} -- 版本与模型"),
             Lang::En => format!("YZ Depth pro2 v{VERSION_STR} -- Version & Models"),
         };
         let body = format!(
-            "YZ Tools / YZ Depth pro2 v{VERSION_STR}\n{daemon_line}\n\n{}\n{models_text}\n{urls_text}",
+            "YZ Tools / YZ Depth pro2 v{VERSION_STR}\n{daemon_line}\n{env_line}\n\n{}\n{models_text}\n{urls_text}",
             match lang {
                 Lang::ZhCn => "【本地模型状态】",
                 Lang::En => "[Local Model Status]",
@@ -2071,6 +2458,49 @@ mod mac {
         }
     }
 
+    fn run_polled_osascript(
+        script: &str,
+        abort_check: &mut dyn FnMut() -> bool,
+        keepalive: &mut dyn FnMut(),
+    ) -> Result<Option<String>, ()> {
+        let Ok(mut child) = Command::new("osascript")
+            .arg("-")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return Ok(None);
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(script.as_bytes());
+        }
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        return Ok(None);
+                    }
+                    let mut stdout = String::new();
+                    if let Some(mut out) = child.stdout.take() {
+                        let _ = out.read_to_string(&mut stdout);
+                    }
+                    return Ok(Some(stdout));
+                }
+                Ok(None) => {
+                    if abort_check() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(());
+                    }
+                    keepalive();
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                Err(_) => return Ok(None),
+            }
+        }
+    }
+
     pub fn confirm_model_download(
         lang: Lang,
         missing: &[ipc::MissingCheckpoint],
@@ -2099,51 +2529,64 @@ mod mac {
             applescript_quote(copy.btn_agree),
             applescript_quote(copy.btn_cancel),
         );
-        let Ok(mut child) = Command::new("osascript")
-            .arg("-")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
-            return ConfirmResult::Declined;
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(script.as_bytes());
+        match run_polled_osascript(&script, abort_check, keepalive) {
+            Ok(Some(reply)) if reply.contains(copy.btn_agree) => ConfirmResult::Approved,
+            Ok(_) => ConfirmResult::Declined,
+            Err(()) => ConfirmResult::Aborted,
         }
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    if !status.success() {
-                        return ConfirmResult::Declined;
-                    }
-                    let mut stdout = String::new();
-                    if let Some(mut out) = child.stdout.take() {
-                        let _ = out.read_to_string(&mut stdout);
-                    }
-                    return if stdout.contains(copy.btn_agree) {
-                        ConfirmResult::Approved
-                    } else {
-                        ConfirmResult::Declined
-                    };
-                }
-                Ok(None) => {
-                    if abort_check() {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return ConfirmResult::Aborted;
-                    }
-                    keepalive();
-                    std::thread::sleep(Duration::from_millis(250));
-                }
-                Err(_) => return ConfirmResult::Declined,
-            }
+    }
+
+    pub fn show_env_missing_dialog(
+        lang: Lang,
+        abort_check: &mut dyn FnMut() -> bool,
+        keepalive: &mut dyn FnMut(),
+    ) -> EnvMissingAction {
+        let copy = build_env_missing_copy(lang);
+        let body = format!(
+            "{}\n\n{}\n\n{}",
+            copy.heading,
+            copy.body_win.replace("\r\n", "\n"),
+            copy.note
+        );
+        let script = format!(
+            "display dialog {} with title {} buttons {{{}, {}}} default button {} cancel button {}\n",
+            applescript_quote(&body),
+            applescript_quote(&copy.title),
+            applescript_quote(copy.btn_help),
+            applescript_quote(copy.btn_close),
+            applescript_quote(copy.btn_close),
+            applescript_quote(copy.btn_close),
+        );
+        match run_polled_osascript(&script, abort_check, keepalive) {
+            Ok(Some(reply)) if reply.contains(copy.btn_help) => EnvMissingAction::OpenHelp,
+            Ok(_) => EnvMissingAction::Close,
+            Err(()) => EnvMissingAction::Aborted,
         }
     }
 }
 
 #[cfg(target_os = "macos")]
 pub use mac::DownloadProgressWindow;
+
+pub fn show_env_missing_dialog(
+    lang: Lang,
+    abort_check: &mut dyn FnMut() -> bool,
+    keepalive: &mut dyn FnMut(),
+) -> EnvMissingAction {
+    #[cfg(windows)]
+    {
+        win::show_env_missing_dialog_with_timeout(lang, None, abort_check, keepalive)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        mac::show_env_missing_dialog(lang, abort_check, keepalive)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (lang, abort_check, keepalive);
+        EnvMissingAction::Close
+    }
+}
 
 pub fn confirm_model_download(
     lang: Lang,

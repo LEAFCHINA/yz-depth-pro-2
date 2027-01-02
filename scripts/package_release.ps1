@@ -86,6 +86,12 @@ if (Test-Path $ShaPath) {
 New-Item -ItemType Directory -Force -Path $Stage | Out-Null
 
 Copy-Item -Path $AexPath -Destination (Join-Path $Stage "YZDepthPro2.aex") -Force
+foreach ($launcher in @("Install.bat", "Uninstall.bat")) {
+    $src = Join-Path $RepoRoot $launcher
+    if (Test-Path $src) {
+        Copy-Item -Path $src -Destination (Join-Path $Stage $launcher) -Force
+    }
+}
 foreach ($doc in @("README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "protocol.md")) {
     $src = Join-Path $RepoRoot $doc
     if (Test-Path $src) {
@@ -96,6 +102,7 @@ foreach ($doc in @("README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "protocol.m
 $ScriptsDst = Join-Path $Stage "scripts"
 New-Item -ItemType Directory -Force -Path $ScriptsDst | Out-Null
 Copy-Item -Path (Join-Path $RepoRoot "scripts\install.ps1") -Destination (Join-Path $ScriptsDst "install.ps1") -Force
+Copy-Item -Path (Join-Path $RepoRoot "scripts\uninstall.ps1") -Destination (Join-Path $ScriptsDst "uninstall.ps1") -Force
 
 # Copy worker source without venv, caches, logs, daemon state, or model weights.
 $WorkerSrc = Join-Path $RepoRoot "worker"
